@@ -51,15 +51,15 @@ namespace CONFIG
         std::vector<DirEntry> home_list = FS::ListDir("/dev_hdd0/home", &ret);
         for(std::vector<DirEntry>::iterator it = home_list.begin(); it != home_list.end(); it++)
 		{
-			if (strcmp(it->name, ".") != 0 && strcmp(it->name, "..") != 0)
+			if (it->name != "." && it->name != "..")
 			{
-				snprintf(path, sizeof(path) - 1, "%s%s%s", "/dev_hdd0/home/", it->name, "/exdata/act.dat");
+				snprintf(path, sizeof(path) - 1, "%s%s%s", "/dev_hdd0/home/", it->name.c_str(), "/exdata/act.dat");
 				if (FS::FileExists(path))
 				{
 					PS3Account account;
-                    snprintf(account.account_id, sizeof(account.account_id)-1, "%s", it->name);
-                    snprintf(account.home_dir, sizeof(account.home_dir)-1, "/dev_hdd0/home/%s", it->name);
-                    snprintf(path, sizeof(path) - 1, "%s%s%s", "/dev_hdd0/home/", it->name, "/localusername");
+                    snprintf(account.account_id, sizeof(account.account_id)-1, "%s", it->name.c_str());
+                    snprintf(account.home_dir, sizeof(account.home_dir)-1, "/dev_hdd0/home/%s", it->name.c_str());
+                    snprintf(path, sizeof(path) - 1, "%s%s%s", "/dev_hdd0/home/", it->name.c_str(), "/localusername");
                     if (FS::FileExists(path))
                     {
                         std::vector<char> local_username = FS::Load(path);
@@ -67,7 +67,7 @@ namespace CONFIG
                     }
                     else
                     {
-                        snprintf(account.username, sizeof(account.username) - 1, "%s", it->name);
+                        snprintf(account.username, sizeof(account.username) - 1, "%s", it->name.c_str());
                     }
 
                     ps3_accounts.insert(std::make_pair(std::string(account.username), account));

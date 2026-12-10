@@ -450,7 +450,7 @@ namespace ZipUtil
 
         if (client == nullptr)
         {
-            ret = archive_read_open_filename(a, file.path, ARCHIVE_TRANSFER_SIZE);
+            ret = archive_read_open_filename(a, file.path.c_str(), ARCHIVE_TRANSFER_SIZE);
             if (ret < ARCHIVE_OK)
             {
                 sprintf(status_message, "%s", "archive_read_open_filename failed");
@@ -459,7 +459,7 @@ namespace ZipUtil
         }
         else
         {
-            client_data = OpenRemoteArchive(file.path, client);
+            client_data = OpenRemoteArchive(file.path.c_str(), client);
             if (client_data == nullptr)
             {
                 sprintf(status_message, "%s", "archive_read_open_filename failed");

@@ -9,8 +9,6 @@
 #include <vector>
 #include "clients/remote_client.h"
 
-#define FTP_CLIENT_MAX_FILENAME_LEN 255
-
 typedef int (*FtpCallbackXfer)(int64_t xfered, void *arg);
 
 struct ftphandle

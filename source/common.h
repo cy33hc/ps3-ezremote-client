@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <string.h>
 #include <lexbor/html/parser.h>
 #include <lexbor/dom/interfaces/element.h>
@@ -32,46 +33,46 @@ typedef struct
 
 struct DirEntry
 {
-    char directory[512];
-    char name[256];
-    char display_size[48];
-    char display_date[48];
-    char path[768];
-    uint64_t file_size;
-    bool isDir;
-    bool isLink;
-    DateTime modified;
-    bool selectable;
+    std::string directory;
+    std::string name;
+    char display_size[48] = {0};
+    char display_date[48] = {0};
+    std::string path;
+    uint64_t file_size = 0;
+    bool isDir = false;
+    bool isLink = false;
+    DateTime modified = {0};
+    bool selectable = false;
 
     friend bool operator<(DirEntry const &a, DirEntry const &b)
     {
-        return strcmp(a.name, b.name) < 0;
+        return a.name < b.name;
     }
 
-    static int DirEntryComparator(const void *v1, const void *v2)
+    static bool DirEntryLess(const DirEntry &a, const DirEntry &b)
     {
-        const DirEntry *p1 = (DirEntry *)v1;
-        const DirEntry *p2 = (DirEntry *)v2;
-        if (strcasecmp(p1->name, "..") == 0)
-            return -1;
-        if (strcasecmp(p2->name, "..") == 0)
-            return 1;
+        bool aIsParent = strcasecmp(a.name.c_str(), "..") == 0;
+        bool bIsParent = strcasecmp(b.name.c_str(), "..") == 0;
+        if (aIsParent && !bIsParent)
+            return true;
+        if (!aIsParent && bIsParent)
+            return false;
 
-        if (p1->isDir && !p2->isDir)
+        if (a.isDir && !b.isDir)
         {
-            return -1;
+            return true;
         }
-        else if (!p1->isDir && p2->isDir)
+        else if (!a.isDir && b.isDir)
         {
-            return 1;
+            return false;
         }
 
-        return strcasecmp(p1->name, p2->name);
+        return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
     }
 
     static void Sort(std::vector<DirEntry> &list)
     {
-        qsort(&list[0], list.size(), sizeof(DirEntry), DirEntryComparator);
+        std::sort(list.begin(), list.end(), DirEntryLess);
     }
 
     static void SetDisplaySize(DirEntry *entry)

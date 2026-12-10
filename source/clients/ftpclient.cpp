@@ -1190,22 +1190,22 @@ int FtpClient::Rmdir(const std::string &path, bool recursive)
 
 		if (list[i].isDir && recursive)
 		{
-			if (strcmp(list[i].name, "..") == 0)
+			if (list[i].name == "..")
 				continue;
 			ret = Rmdir(list[i].path, recursive);
 			if (ret == 0)
 			{
-				sprintf(status_message, "%s %s", lang_strings[STR_FAIL_DEL_DIR_MSG], list[i].path);
+				sprintf(status_message, "%s %s", lang_strings[STR_FAIL_DEL_DIR_MSG], list[i].path.c_str());
 				return 0;
 			}
 		}
 		else
 		{
-			sprintf(activity_message, "%s %s\n", lang_strings[STR_DELETING], list[i].path);
+			sprintf(activity_message, "%s %s\n", lang_strings[STR_DELETING], list[i].path.c_str());
 			ret = Delete(list[i].path);
 			if (ret == 0)
 			{
-				sprintf(status_message, "%s %s", lang_strings[STR_FAIL_DEL_FILE_MSG], list[i].path);
+				sprintf(status_message, "%s %s", lang_strings[STR_FAIL_DEL_FILE_MSG], list[i].path.c_str());
 				return 0;
 			}
 		}
@@ -1445,15 +1445,8 @@ int FtpClient::ParseDirEntry(char *line, DirEntry *dirEntry)
 		if (token == NULL)
 			return -1;
 
-		// Retrieve the length of the filename
-		n = strlen(token);
-		// Limit the number of characters to copy
-		n = MIN(n, FTP_CLIENT_MAX_FILENAME_LEN);
-
 		// Copy the filename
-		strncpy(dirEntry->name, token, n);
-		// Properly terminate the string with a NULL character
-		dirEntry->name[n] = '\0';
+		dirEntry->name = token;
 	}
 	// Unix listing format?
 	else
@@ -1550,15 +1543,8 @@ int FtpClient::ParseDirEntry(char *line, DirEntry *dirEntry)
 		if (token == NULL)
 			return -1;
 
-		// Retrieve the length of the filename
-		n = strlen(token);
-		// Limit the number of characters to copy
-		n = MIN(n, FTP_CLIENT_MAX_FILENAME_LEN);
-
 		// Copy the filename
-		strncpy(dirEntry->name, token, n);
-		// Properly terminate the string with a NULL character
-		dirEntry->name[n] = '\0';
+		dirEntry->name = token;
 	}
 
 	// The directory entry is valid
@@ -1579,7 +1565,7 @@ int FtpClient::ParseMLSDDirEntry(char *line, DirEntry *dirEntry)
 
 	// path is the rest of the line after space
 	token = strtok_r(p, "\r\n", &p);
-	snprintf(dirEntry->name, 256, "%s", token);
+	dirEntry->name = token;
 
 	// split properties by semi-colon and get the key value pair
 	while ((keypair = strtok_r(facts, ";", &facts)))
@@ -1627,18 +1613,17 @@ std::vector<DirEntry> FtpClient::ListDir(const std::string &path)
 		while (ret > 0)
 		{
 			DirEntry entry;
-			memset(&entry, 0, sizeof(entry));
 			entry.selectable = true;
 			if (ParseDirEntry(buf, &entry) > 0)
 			{
-				sprintf(entry.directory, "%s", path.c_str());
+				entry.directory = path;
 				if (path.length() > 0 && path[path.length() - 1] == '/')
 				{
-					sprintf(entry.path, "%s%s", path.c_str(), entry.name);
+					entry.path = path + entry.name;
 				}
 				else
 				{
-					sprintf(entry.path, "%s/%s", path.c_str(), entry.name);
+					entry.path = path + "/" + entry.name;
 				}
 
 				if (entry.isDir)
@@ -1649,7 +1634,7 @@ std::vector<DirEntry> FtpClient::ListDir(const std::string &path)
 				{
 					DirEntry::SetDisplaySize(&entry);
 				}
-				if (strcmp(entry.name, "..") != 0 && strcmp(entry.name, ".") != 0)
+				if (entry.name != ".." && entry.name != ".")
 					out.push_back(entry);
 			}
 			ret = FtpRead(buf, 1024, nData);

@@ -66,7 +66,6 @@ std::vector<DirEntry> IISClient::ListDir(const std::string &path)
             node = element->node.first_child;
 
             DirEntry entry;
-            memset(&entry, 0, sizeof(DirEntry));
             do
             {
                 if (node->type == LXB_DOM_NODE_TYPE_ELEMENT)
@@ -79,18 +78,18 @@ std::vector<DirEntry> IISClient::ListDir(const std::string &path)
                         tmp = std::string((const char *)name, name_len);
                         if (tmp.compare("[To Parent Directory]") != 0)
                         {
-                            sprintf(entry.directory, "%s", path.c_str());
-                            sprintf(entry.name, "%s", tmp.c_str());
+                            entry.directory = path;
+                            entry.name = tmp;
                             if (path.length() > 0 && path[path.length() - 1] == '/')
                             {
-                                sprintf(entry.path, "%s%s", path.c_str(), entry.name);
+                                entry.path = path + entry.name;
                             }
                             else
                             {
-                                sprintf(entry.path, "%s/%s", path.c_str(), entry.name);
+                                entry.path = path + "/" + entry.name;
                             }
                             out.push_back(entry);
-                            memset(&entry, 0, sizeof(DirEntry));
+                            entry = DirEntry();
                         }
                     }
                 }

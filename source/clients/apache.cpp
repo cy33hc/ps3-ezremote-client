@@ -14,18 +14,10 @@ std::vector<DirEntry> ApacheClient::ListDir(const std::string &path)
     CHTTPClient::HttpResponse res;
     std::vector<DirEntry> out;
     DirEntry entry;
-    memset(&entry, 0, sizeof(DirEntry));
 
-    if (path[path.length() - 1] == '/' && path.length() > 1)
-    {
-        strcpy(entry.directory, path.c_str());
-    }
-    else
-    {
-        sprintf(entry.directory, "%s", path.c_str());
-    }
-    sprintf(entry.name, "..");
-    sprintf(entry.path, "%s", entry.directory);
+    entry.directory = path;
+    entry.name = "..";
+    entry.path = entry.directory;
     sprintf(entry.display_size, "%s", lang_strings[STR_FOLDER]);
     entry.file_size = 0;
     entry.isDir = true;
@@ -80,7 +72,6 @@ std::vector<DirEntry> ApacheClient::ListDir(const std::string &path)
             for (size_t i = 0; i < lxb_dom_collection_length(collection); i++)
             {
                 DirEntry entry;
-                memset(&entry, 0, sizeof(DirEntry));
 
                 element = lxb_dom_collection_element(collection, i);
                 node = NextChildElement(element);
@@ -144,15 +135,15 @@ std::vector<DirEntry> ApacheClient::ListDir(const std::string &path)
                         tmp_string = BaseClient::UnEscape(tmp_string);
                         if (tmp_string.compare("..") != 0)
                         {
-                            sprintf(entry.directory, "%s", path.c_str());
-                            sprintf(entry.name, "%s", tmp_string.c_str());
+                            entry.directory = path;
+                            entry.name = tmp_string;
                             if (path.length() > 0 && path[path.length() - 1] == '/')
                             {
-                                sprintf(entry.path, "%s%s", path.c_str(), entry.name);
+                                entry.path = path + entry.name;
                             }
                             else
                             {
-                                sprintf(entry.path, "%s/%s", path.c_str(), entry.name);
+                                entry.path = path + "/" + entry.name;
                             }
                         }
                     }

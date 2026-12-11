@@ -54,6 +54,11 @@
 
 #define CONFIG_LANGUAGE "language"
 
+#define CONFIG_RESUME_FILE_SIZE "resume_file_size"
+#define CONFIG_TRANSFER_RETRIES "transfer_retries"
+#define DEFAULT_RESUME_FILE_SIZE (100 * 1024 * 1024)
+#define DEFAULT_TRANSFER_RETRIES 3
+
 #define HTTP_SERVER_APACHE "Apache"
 #define HTTP_SERVER_MS_IIS "Microsoft IIS"
 #define HTTP_SERVER_NGINX "Nginx"
@@ -108,6 +113,8 @@ extern RemoteSettings *remote_settings;
 extern RemoteClient *remoteclient;
 extern PackageUrlInfo install_pkg_url;
 extern int max_edit_file_size;
+extern int resume_file_size;
+extern int transfer_retries;
 extern unsigned char cipher_key[32];
 extern unsigned char cipher_iv[16];
 extern bool show_hidden_files;

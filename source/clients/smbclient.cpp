@@ -504,6 +504,16 @@ ClientType SmbClient::clientType()
 	return CLIENT_TYPE_SMB;
 }
 
+bool SmbClient::SupportsRange(const std::string &path)
+{
+	return true;
+}
+
+bool SmbClient::SupportsResumeUpload(const std::string &path)
+{
+	return true;
+}
+
 uint32_t SmbClient::SupportedActions()
 {
 	return REMOTE_ACTION_ALL ^ REMOTE_ACTION_CUT ^ REMOTE_ACTION_COPY ^ REMOTE_ACTION_PASTE;

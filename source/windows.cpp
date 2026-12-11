@@ -39,6 +39,8 @@ static char *ime_single_field;
 static int ime_field_size;
 
 static char txt_http_server_port[6];
+static char resume_size_text[16];
+static char retries_text[16];
 
 bool handle_updates = false;
 int64_t bytes_transfered;
@@ -61,6 +63,7 @@ char local_filter[32];
 char remote_filter[32];
 char dialog_editor_text[1024];
 char activity_message[1024];
+char retry_message[256];
 int selected_browser = 0;
 int saved_selected_browser;
 bool activity_inprogess = false;
@@ -112,6 +115,8 @@ namespace Windows
         sprintf(local_file_to_select, "..");
         sprintf(remote_file_to_select, "..");
         sprintf(status_message, "");
+        sprintf(activity_message, "");
+        sprintf(retry_message, "");
         sprintf(local_filter, "");
         sprintf(remote_filter, "");
         // sprintf(txt_http_server_port, "%d", http_server_port);
@@ -1390,7 +1395,13 @@ namespace Windows
                 ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 485);
                 ImGui::Text("%s", activity_message);
                 ImGui::PopTextWrapPos();
-                ImGui::SetCursorPosY(cur_pos.y + 50);
+                if (retry_message[0] != '\0')
+                {
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 485);
+                    ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.0f, 1.0f), "%s", retry_message);
+                    ImGui::PopTextWrapPos();
+                }
+                ImGui::SetCursorPosY(cur_pos.y + (retry_message[0] != '\0' ? 85 : 50));
 
                 if (file_transfering)
                 {
@@ -1616,6 +1627,42 @@ namespace Windows
                             ImGui::SetItemDefaultFocus();
                     }
                     ImGui::EndCombo();
+                }
+
+                ImGui::SetCursorPosX(posX + 5);
+                ImGui::Text("%s", lang_strings[STR_RESUME_FILE_SIZE]);
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(posX + 100);
+                char size_value[32];
+                sprintf(size_value, "%d MB##resumesize", resume_file_size / (1024 * 1024));
+                if (ImGui::Button(size_value, ImVec2(285, 0)))
+                {
+                    ResetImeCallbacks();
+                    sprintf(resume_size_text, "%d", resume_file_size / (1024 * 1024));
+                    ime_single_field = resume_size_text;
+                    ime_field_size = 9;
+                    ime_callback = SingleValueImeCallback;
+                    ime_after_update = AfterResumeSizeCallback;
+                    Dialog::initImeDialog(lang_strings[STR_RESUME_FILE_SIZE], resume_size_text, ime_field_size, OSK_PANEL_TYPE_DEFAULT, 50, 50);
+                    gui_mode = GUI_MODE_IME;
+                }
+
+                ImGui::SetCursorPosX(posX + 5);
+                ImGui::Text("%s", lang_strings[STR_RETRIES]);
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(posX + 100);
+                char retries_value[32];
+                sprintf(retries_value, "%d##retries", transfer_retries);
+                if (ImGui::Button(retries_value, ImVec2(285, 0)))
+                {
+                    ResetImeCallbacks();
+                    sprintf(retries_text, "%d", transfer_retries);
+                    ime_single_field = retries_text;
+                    ime_field_size = 3;
+                    ime_callback = SingleValueImeCallback;
+                    ime_after_update = AfterRetriesCallback;
+                    Dialog::initImeDialog(lang_strings[STR_RETRIES], retries_text, ime_field_size, OSK_PANEL_TYPE_DEFAULT, 50, 50);
+                    gui_mode = GUI_MODE_IME;
                 }
 
                 ImGui::Separator();
@@ -2261,6 +2308,26 @@ namespace Windows
     }
 
     void NullAfterValueChangeCallback(int ime_result) {}
+
+    void AfterResumeSizeCallback(int ime_result)
+    {
+        long mb = strtol(resume_size_text, nullptr, 10);
+        if (mb < 0)
+            mb = 0;
+        if (mb > 2000)
+            mb = 2000;
+        resume_file_size = (int)(mb * 1024 * 1024);
+    }
+
+    void AfterRetriesCallback(int ime_result)
+    {
+        int retries = atoi(retries_text);
+        if (retries < 0)
+            retries = 0;
+        if (retries > 20)
+            retries = 20;
+        transfer_retries = retries;
+    }
 
     void AfterLocalFileChangesCallback(int ime_result)
     {

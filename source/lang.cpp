@@ -175,6 +175,10 @@ char lang_strings[LANG_STRINGS_NUM][LANG_STR_SIZE] = {
 	"Package install is running in the background. Don't close the app while install is in progress",		// STR_BACKGROUND_INSTALL_INPROGRESS
 	"Account",																								// STR_ACCOUNT
 	"Account for installing RAP/RIF",																		// STR_ACCOUNT_TIP
+	"Resume upload/download file size (MB)",																// STR_RESUME_FILE_SIZE
+	"Max retries for resumable upload/download",															// STR_RETRIES
+	"Retrying",																							// STR_RETRYING
+	"Resuming previous download",																			// STR_RESUMING_DOWNLOAD
 };
 
 bool needs_extended_font = false;

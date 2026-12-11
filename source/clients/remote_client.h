@@ -67,6 +67,8 @@ public:
     virtual int Quit() = 0;
     virtual ClientType clientType() = 0;
     virtual uint32_t SupportedActions() = 0;
+    virtual bool SupportsRange(const std::string &path) { return false; }
+    virtual bool SupportsResumeUpload(const std::string &dest) { return false; }
 };
 
 #endif

@@ -1,9 +1,12 @@
 #include <fstream>
+#include <cstdio>
+#include <unistd.h>
 #include <curl/curl.h>
 #include <sys/time.h>
 #include "clients/remote_client.h"
 #include "clients/baseclient.h"
 #include "config.h"
+#include "fs.h"
 #include "lang.h"
 #include "util.h"
 #include "windows.h"
@@ -82,6 +85,7 @@ int BaseClient::Size(const std::string &path, int64_t *size)
 {
     CHTTPClient::HeadersMap headers;
     CHTTPClient::HttpResponse res;
+    range_supported = false;
 
     std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
     if (client->Head(encoded_url, headers, res))
@@ -91,6 +95,12 @@ int BaseClient::Size(const std::string &path, int64_t *size)
             std::string content_length = res.mapHeadersLowercase["content-length"];
             if (content_length.length() > 0)
                 *size = atoll(content_length.c_str());
+
+            auto accept_ranges = res.mapHeadersLowercase.find("accept-ranges");
+            if (accept_ranges != res.mapHeadersLowercase.end() &&
+                accept_ranges->second.find("bytes") != std::string::npos)
+                range_supported = true;
+
             return 1;
         }
         else // Server doesn't support HEAD request. Try get range with 0 bytes and grab size from the response header 
@@ -109,6 +119,7 @@ int BaseClient::Size(const std::string &path, int64_t *size)
                     if (range_parts.size() == 2)
                     {
                         *size = atoll(range_parts[1].c_str());
+                        range_supported = true;
                         return 1;
                     }
                 }
@@ -122,12 +133,16 @@ int BaseClient::Size(const std::string &path, int64_t *size)
     return 0;
 }
 
+bool BaseClient::SupportsRange(const std::string &path)
+{
+    return range_supported;
+}
+
 int BaseClient::Get(const std::string &outputfile, const std::string &path, uint64_t offset)
 {
     long status;
     bytes_transfered = 0;
     prev_tick = Util::GetTick();
-    CHTTPClient::HeadersMap headers;
 
     if (!Size(path, &bytes_to_download))
     {
@@ -137,15 +152,36 @@ int BaseClient::Get(const std::string &outputfile, const std::string &path, uint
 
     client->SetProgressFnCallback(&bytes_transfered, DownloadProgressCallback);
     std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
-    if (client->DownloadFile(outputfile, encoded_url, status))
-    {
-        return 1;
-    }
-    else
+
+    if (!client->DownloadFile(outputfile, encoded_url, status, offset))
     {
         sprintf(this->response, "%ld - %s", status, lang_strings[STR_FAIL_DOWNLOAD_MSG]);
+        return 0;
     }
-    return 0;
+
+    if (offset > 0 && status != 206)
+    {
+        // A 200 means the server ignored the Range request and appended the
+        // whole file. Restore the original partial file instead of deleting
+        // it so the caller can retry from the last valid offset.
+        if (status == 200)
+        {
+            if (FS::GetSize(outputfile) >= (int64_t)offset)
+            {
+                if (truncate(outputfile.c_str(), (off_t)offset) != 0)
+                    remove(outputfile.c_str());
+            }
+            else
+            {
+                remove(outputfile.c_str());
+            }
+        }
+        // For other non-206 statuses CHTTPClient has already removed the file.
+        sprintf(this->response, "%ld - %s", status, lang_strings[STR_FAIL_DOWNLOAD_MSG]);
+        return 0;
+    }
+
+    return 1;
 }
 
 int BaseClient::GetRange(const std::string &path, void *buffer, uint64_t size, uint64_t offset)

@@ -102,6 +102,7 @@ int confirm_transfer_state = -1;
 int overwrite_type = OVERWRITE_PROMPT;
 
 int confirm_state = CONFIRM_NONE;
+int confirm_kind = CONFIRM_KIND_YESNO;
 char confirm_message[256];
 ACTIONS action_to_take = ACTION_NONE;
 
@@ -1013,6 +1014,7 @@ namespace Windows
             ImGui::PushID("Delete##settings");
             if (ImGui::Selectable(lang_strings[STR_DELETE], false, getSelectableFlag(REMOTE_ACTION_DELETE) | ImGuiSelectableFlags_DontClosePopups, ImVec2(135, 0)))
             {
+                confirm_kind = CONFIRM_KIND_YESNO;
                 confirm_state = CONFIRM_WAIT;
                 sprintf(confirm_message, "%s", lang_strings[STR_DEL_CONFIRM_MSG]);
                 if (local_browser_selected)
@@ -1238,30 +1240,92 @@ namespace Windows
         if (confirm_state == CONFIRM_WAIT)
         {
             ImGui::OpenPopup(lang_strings[STR_CONFIRM]);
-            ImGui::SetNextWindowPos(ImVec2(200, 200));
-            ImGui::SetNextWindowSizeConstraints(ImVec2(400, 100), ImVec2(400, 200), NULL, NULL);
+            // Centred on the display, whatever its resolution.
+            ImGuiViewport *confirm_viewport = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(
+                ImVec2(confirm_viewport->Pos.x + confirm_viewport->Size.x * 0.5f,
+                       confirm_viewport->Pos.y + confirm_viewport->Size.y * 0.5f),
+                ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            // The yes/no prompt only needs room for two small buttons.
+            // The app's logical viewport is 848x512 (scaled to the video
+            // resolution by tiny3d_UserViewport), so the overwrite row
+            // 120 + 120 + 170 + 120 plus three gaps must stay well inside it.
+            bool overwrite_prompt = confirm_kind != CONFIRM_KIND_YESNO;
+            float dialog_width = overwrite_prompt ? 640.0f : 480.0f;
+            ImGui::SetNextWindowSizeConstraints(ImVec2(dialog_width, 100), ImVec2(dialog_width, 200), NULL, NULL);
             if (ImGui::BeginPopupModal(lang_strings[STR_CONFIRM], NULL, ImGuiWindowFlags_AlwaysAutoResize))
             {
-                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 620);
+                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + dialog_width - 20.0f);
                 ImGui::Text("%s", confirm_message);
                 ImGui::PopTextWrapPos();
                 ImGui::NewLine();
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 100);
+                // Buttons are 120 + 120 + 170 + 120 wide, three gaps between.
+                float buttons_width = overwrite_prompt
+                    ? 530.0f + ImGui::GetStyle().ItemSpacing.x * 3.0f
+                    : 200.0f + ImGui::GetStyle().ItemSpacing.x;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                                     (ImGui::GetContentRegionAvail().x - buttons_width) * 0.5f);
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5);
-                if (ImGui::Button(lang_strings[STR_NO], ImVec2(100, 0)))
+                // Overwriting is the destructive answer, so the safe one takes
+                // the focus when the dialog appears.
+                if (ImGui::IsWindowAppearing())
                 {
-                    confirm_state = CONFIRM_NO;
-                    selected_action = ACTION_NONE;
-                    SetModalMode(false);
-                    ImGui::CloseCurrentPopup();
-                };
-                ImGui::SameLine();
-                if (ImGui::Button(lang_strings[STR_YES], ImVec2(100, 0)))
+                    ImGui::SetKeyboardFocusHere();
+                }
+
+                if (confirm_kind == CONFIRM_KIND_YESNO)
                 {
-                    confirm_state = CONFIRM_YES;
-                    selected_action = action_to_take;
-                    SetModalMode(false);
-                    ImGui::CloseCurrentPopup();
+                    if (ImGui::Button(lang_strings[STR_NO], ImVec2(100, 0)))
+                    {
+                        confirm_state = CONFIRM_NO;
+                        selected_action = ACTION_NONE;
+                        SetModalMode(false);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(lang_strings[STR_YES], ImVec2(100, 0)))
+                    {
+                        confirm_state = CONFIRM_YES;
+                        selected_action = action_to_take;
+                        SetModalMode(false);
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                else
+                {
+                    if (ImGui::Button(lang_strings[STR_SKIP], ImVec2(120, 0)))
+                    {
+                        confirm_state = CONFIRM_NO;
+                        selected_action = ACTION_NONE;
+                        SetModalMode(false);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(lang_strings[STR_OVERWRITE], ImVec2(120, 0)))
+                    {
+                        confirm_state = CONFIRM_YES;
+                        selected_action = action_to_take;
+                        SetModalMode(false);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(lang_strings[STR_ALWAYS_OVERWRITE], ImVec2(170, 0)))
+                    {
+                        confirm_state = CONFIRM_ALL;
+                        selected_action = action_to_take;
+                        SetModalMode(false);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(lang_strings[STR_CANCEL], ImVec2(120, 0)))
+                    {
+                        // ps3 has no activity cancel; PromptOverwrite turns this
+                        // into a skip of just this file.
+                        confirm_state = CONFIRM_CANCEL;
+                        selected_action = ACTION_NONE;
+                        SetModalMode(false);
+                        ImGui::CloseCurrentPopup();
+                    }
                 }
                 ImGui::EndPopup();
             }

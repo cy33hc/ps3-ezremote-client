@@ -488,6 +488,60 @@ namespace Actions
         return 0;
     }
 
+    // Only one overwrite question is shown at a time; the answer belongs to the
+    // operation that asked it.
+    static pthread_mutex_t confirm_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+    // Per-activity snapshot of the overwrite policy, so "always overwrite"
+    // only affects the transfer that asked for it. -1 means "not snapshotted
+    // yet", so OverwriteType() falls back to the global setting.
+    static thread_local int tls_overwrite_type = -1;
+
+    static int OverwriteType()
+    {
+        return tls_overwrite_type >= 0 ? tls_overwrite_type : overwrite_type;
+    }
+
+    static void SetOverwriteType(int type)
+    {
+        tls_overwrite_type = type;
+    }
+
+    static void SnapshotOverwrite()
+    {
+        tls_overwrite_type = overwrite_type;
+    }
+
+    // Asks the user whether dest may be overwritten and returns true when it may.
+    static bool PromptOverwrite(const char *dest)
+    {
+        pthread_mutex_lock(&confirm_mutex);
+        sprintf(confirm_message, "%s %s?", lang_strings[STR_OVERWRITE], dest);
+        confirm_kind = CONFIRM_KIND_OVERWRITE;
+        confirm_state = CONFIRM_WAIT;
+        action_to_take = selected_action;
+        activity_inprogess = false;
+        while (confirm_state == CONFIRM_WAIT)
+        {
+            sysUsleep(100000);
+        }
+        activity_inprogess = true;
+        selected_action = action_to_take;
+        if (confirm_state == CONFIRM_ALL)
+        {
+            dont_prompt_overwrite = true;
+            SetOverwriteType(OVERWRITE_ALL);
+            confirm_state = CONFIRM_YES;
+        }
+        else if (confirm_state == CONFIRM_CANCEL)
+        {
+            // ps3 has no activity cancel; just skip this file.
+            confirm_state = CONFIRM_NO;
+        }
+        pthread_mutex_unlock(&confirm_mutex);
+        return confirm_state == CONFIRM_YES;
+    }
+
     int UploadFile(const char *src, const char *dest)
     {
         int ret;
@@ -499,20 +553,11 @@ namespace Actions
             return 0;
         }
 
-        if (overwrite_type == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
         {
-            sprintf(confirm_message, "%s %s?", lang_strings[STR_OVERWRITE], dest);
-            confirm_state = CONFIRM_WAIT;
-            action_to_take = selected_action;
-            activity_inprogess = false;
-            while (confirm_state == CONFIRM_WAIT)
-            {
-                sysUsleep(100000);
-            }
-            activity_inprogess = true;
-            selected_action = action_to_take;
+            PromptOverwrite(dest);
         }
-        else if (overwrite_type == OVERWRITE_NONE && remoteclient->FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && remoteclient->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -606,6 +651,7 @@ namespace Actions
 
     void *UploadFilesThread(void *argp)
     {
+        SnapshotOverwrite();
         file_transfering = true;
         std::vector<DirEntry> files;
         if (multi_selected_local_files.size() > 0)
@@ -659,20 +705,11 @@ namespace Actions
             return 0;
         }
 
-        if (overwrite_type == OVERWRITE_PROMPT && FS::FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && FS::FileExists(dest))
         {
-            sprintf(confirm_message, "%s %s?", lang_strings[STR_OVERWRITE], dest);
-            confirm_state = CONFIRM_WAIT;
-            action_to_take = selected_action;
-            activity_inprogess = false;
-            while (confirm_state == CONFIRM_WAIT)
-            {
-                sysUsleep(100000);
-            }
-            activity_inprogess = true;
-            selected_action = action_to_take;
+            PromptOverwrite(dest);
         }
-        else if (overwrite_type == OVERWRITE_NONE && FS::FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && FS::FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -761,6 +798,7 @@ namespace Actions
 
     void *DownloadFilesThread(void *argp)
     {
+        SnapshotOverwrite();
         file_transfering = true;
         std::vector<DirEntry> files;
         if (multi_selected_remote_files.size() > 0)
@@ -844,6 +882,7 @@ namespace Actions
             file_transfering = false;
             if (!INSTALLER::canInstallRemotePkg(url))
             {
+                confirm_kind = CONFIRM_KIND_YESNO;
                 confirm_state = CONFIRM_WAIT;
                 action_to_take = selected_action;
                 activity_inprogess = false;
@@ -1464,20 +1503,11 @@ namespace Actions
     int CopyOrMoveLocalFile(const char *src, const char *dest, bool isCopy)
     {
         int ret;
-        if (overwrite_type == OVERWRITE_PROMPT && FS::FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && FS::FileExists(dest))
         {
-            sprintf(confirm_message, "%s %s?", lang_strings[STR_OVERWRITE], dest);
-            confirm_state = CONFIRM_WAIT;
-            action_to_take = selected_action;
-            activity_inprogess = false;
-            while (confirm_state == CONFIRM_WAIT)
-            {
-                sysUsleep(100000);
-            }
-            activity_inprogess = true;
-            selected_action = action_to_take;
+            PromptOverwrite(dest);
         }
-        else if (overwrite_type == OVERWRITE_NONE && FS::FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && FS::FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -1614,6 +1644,7 @@ namespace Actions
 
     void *MoveLocalFilesThread(void *argp)
     {
+        SnapshotOverwrite();
         file_transfering = true;
         for (std::vector<DirEntry>::iterator it = local_paste_files.begin(); it != local_paste_files.end(); ++it)
         {
@@ -1662,6 +1693,7 @@ namespace Actions
 
     void *CopyLocalFilesThread(void *argp)
     {
+        SnapshotOverwrite();
         file_transfering = true;
         for (std::vector<DirEntry>::iterator it = local_paste_files.begin(); it != local_paste_files.end(); ++it)
         {
@@ -1718,21 +1750,11 @@ namespace Actions
     int CopyOrMoveRemoteFile(const std::string &src, const std::string &dest, bool isCopy)
     {
         int ret;
-        if (overwrite_type == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
         {
-            sprintf(confirm_message, "%s %s?", lang_strings[STR_OVERWRITE], dest.c_str());
-            confirm_state = CONFIRM_WAIT;
-            action_to_take = selected_action;
-            activity_inprogess = false;
-            while (confirm_state == CONFIRM_WAIT)
-            {
-                sysUsleep(100000);
-                
-            }
-            activity_inprogess = true;
-            selected_action = action_to_take;
+            PromptOverwrite(dest.c_str());
         }
-        else if (overwrite_type == OVERWRITE_NONE && remoteclient->FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && remoteclient->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -1754,6 +1776,7 @@ namespace Actions
 
     void *MoveRemoteFilesThread(void *argp)
     {
+        SnapshotOverwrite();
         file_transfering = false;
         for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
         {
@@ -1870,6 +1893,7 @@ namespace Actions
 
     void *CopyRemoteFilesThread(void *argp)
     {
+        SnapshotOverwrite();
         file_transfering = false;
         for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
         {

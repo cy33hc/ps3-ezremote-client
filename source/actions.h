@@ -11,6 +11,13 @@ extern "C" {
 #define CONFIRM_WAIT 0
 #define CONFIRM_YES 1
 #define CONFIRM_NO 2
+#define CONFIRM_ALL 3
+#define CONFIRM_CANCEL 4
+
+// Which confirm dialog is waiting: a plain yes/no, or the overwrite prompt
+// with its extra "always overwrite" and "cancel" answers.
+#define CONFIRM_KIND_YESNO 0
+#define CONFIRM_KIND_OVERWRITE 1
 
 #ifdef __cplusplus
 	extern "C" {

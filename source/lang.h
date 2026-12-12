@@ -170,7 +170,9 @@
 	FUNC(STR_RESUME_FILE_SIZE)              \
 	FUNC(STR_RETRIES)                       \
 	FUNC(STR_RETRYING)                      \
-	FUNC(STR_RESUMING_DOWNLOAD)
+	FUNC(STR_RESUMING_DOWNLOAD)             \
+	FUNC(STR_SKIP)                          \
+	FUNC(STR_ALWAYS_OVERWRITE)
 
 #define GET_VALUE(x) x,
 #define GET_STRING(x) #x,
@@ -180,7 +182,7 @@ enum
 	FOREACH_STR(GET_VALUE)
 };
 
-#define LANG_STRINGS_NUM 167
+#define LANG_STRINGS_NUM 169
 #define LANG_ID_SIZE 64
 #define LANG_STR_SIZE 384
 extern char lang_identifiers[LANG_STRINGS_NUM][LANG_ID_SIZE];

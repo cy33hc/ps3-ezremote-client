@@ -72,6 +72,7 @@ bool file_transfering = false;
 bool set_focus_to_local = false;
 bool set_focus_to_remote = false;
 bool select_url_inprogress = false;
+bool set_focus_to_connect = false;
 char extract_zip_folder[256];
 char zip_file_path[384];
 bool show_settings = false;
@@ -164,7 +165,15 @@ namespace Windows
 
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) && !paused)
         {
-            set_focus_to_remote = true;
+            if(remoteclient != nullptr && remoteclient->IsConnected())
+            {
+                set_focus_to_remote = true;
+            }
+            else
+            {
+                set_focus_to_connect = true;
+            }
+
         }
 
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) && !paused)
@@ -274,6 +283,12 @@ namespace Windows
     {
         ImGuiStyle *style = &ImGui::GetStyle();
         ImVec4 *colors = style->Colors;
+
+        if (paused || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        {
+            set_focus_to_connect = false;
+        }
+
         static char title[64];
         sprintf(title, "ezRemote %s", lang_strings[STR_CONNECTION_SETTINGS]);
         BeginGroupPanel(title, ImVec2(833, 100));
@@ -285,10 +300,12 @@ namespace Windows
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 4);
         bool is_connected = remoteclient != nullptr && remoteclient->IsConnected();
 
-        if (ImGui::IsWindowAppearing())
+        if (ImGui::IsWindowAppearing() || set_focus_to_connect)
         {
-            ImGui::SetItemDefaultFocus();
+            ImGui::SetKeyboardFocusHere();
+            set_focus_to_connect = false;
         }
+
         sprintf(id, "%s###connectbutton", is_connected ? lang_strings[STR_DISCONNECT] : lang_strings[STR_CONNECT]);
         if (ImGui::Button(id, ImVec2(75, 0)))
         {
@@ -1953,6 +1970,15 @@ namespace Windows
             ShowSettingsDialog();
             ShowImageDialog();
             ShowPackageInfoDialog();
+
+            static bool browser_was_selected = false;
+            bool browser_selected = selected_browser != 0;
+            bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+            if (!paused && !popup_open && browser_was_selected && !browser_selected)
+            {
+                set_focus_to_connect = true;
+            }
+            browser_was_selected = browser_selected;
         }
         ImGui::End();
     }
@@ -2124,6 +2150,10 @@ namespace Windows
         case ACTION_CONNECT:
             sprintf(status_message, "%s", "");
             Actions::Connect();
+            if(remoteclient != nullptr && remoteclient->IsConnected())
+            {
+                set_focus_to_remote = true;
+            }
             break;
         case ACTION_DISCONNECT:
             sprintf(status_message, "%s", "");

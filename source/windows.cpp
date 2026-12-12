@@ -1690,8 +1690,8 @@ namespace Windows
                 ImGui::SetCursorPosX(posX + 5);
                 ImGui::Text("%s", lang_strings[STR_LANGUAGE]);
                 ImGui::SameLine();
-                ImGui::SetCursorPosX(posX + 100);
-                ImGui::SetNextItemWidth(285);
+                ImGui::SetCursorPosX(posX + 290);
+                ImGui::SetNextItemWidth(95);
                 if (ImGui::BeginCombo("##Language", language, ImGuiComboFlags_PopupAlignLeft | ImGuiComboFlags_HeightLargest))
                 {
                     for (int n = 0; n < langs.size(); n++)
@@ -1713,10 +1713,10 @@ namespace Windows
                 ImGui::SetCursorPosX(posX + 5);
                 ImGui::Text("%s", lang_strings[STR_RESUME_FILE_SIZE]);
                 ImGui::SameLine();
-                ImGui::SetCursorPosX(posX + 100);
+                ImGui::SetCursorPosX(posX + 290);
                 char size_value[32];
                 sprintf(size_value, "%d MB##resumesize", resume_file_size / (1024 * 1024));
-                if (ImGui::Button(size_value, ImVec2(285, 0)))
+                if (ImGui::Button(size_value, ImVec2(95, 0)))
                 {
                     ResetImeCallbacks();
                     sprintf(resume_size_text, "%d", resume_file_size / (1024 * 1024));
@@ -1731,10 +1731,10 @@ namespace Windows
                 ImGui::SetCursorPosX(posX + 5);
                 ImGui::Text("%s", lang_strings[STR_RETRIES]);
                 ImGui::SameLine();
-                ImGui::SetCursorPosX(posX + 100);
+                ImGui::SetCursorPosX(posX + 290);
                 char retries_value[32];
                 sprintf(retries_value, "%d##retries", transfer_retries);
-                if (ImGui::Button(retries_value, ImVec2(285, 0)))
+                if (ImGui::Button(retries_value, ImVec2(95, 0)))
                 {
                     ResetImeCallbacks();
                     sprintf(retries_text, "%d", transfer_retries);

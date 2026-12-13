@@ -1,0 +1,14 @@
+diff --git a/lib/source/mm.c b/lib/source/mm.c
+index 15678c2..d03c151 100644
+--- a/lib/source/mm.c
++++ b/lib/source/mm.c
+@@ -18,6 +18,9 @@ void *rsxtiny_MemAlign(s32 alignment, s32 size) {
+ 
+        if(alignment==-1) return NULL;
+ 	}
++	/* Firmware may report the RSX local memory base sign-extended to 64-bit
++	   (e.g. 0xFFFFFFFFC0000000); the real effective address is 32-bit. */
++	heap_pointer = (void *)(u64)(u32)(u64)heap_pointer;
+ 	void *pointer = heap_pointer;
+ 	pointer = (void *)((((u64) pointer) + (alignment-1)) & (-alignment)); // Align
+     #ifdef OLD_TINY3D

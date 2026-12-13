@@ -157,7 +157,7 @@ struct actdat *actdat_get(const char* base)
 
     actdat = (struct actdat *) malloc(sizeof(struct actdat));
 	if (actdat == NULL)
-		goto fail;
+		return NULL;
 
     snprintf(path, sizeof(path), "%s" "act.dat", base);
 
@@ -165,13 +165,6 @@ struct actdat *actdat_get(const char* base)
 	memcpy(actdat, data.data(), data.size());
 
     return actdat;
-
-fail:
-	if (actdat != NULL) {
-		free(actdat);
-	}
-
-	return NULL; 
 }
 
 int rap2rif(const uint8_t* rap, const char* content_id, const char *exdata_path)

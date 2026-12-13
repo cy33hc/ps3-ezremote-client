@@ -1,0 +1,75 @@
+diff --git a/lib/source/tiny3d.c b/lib/source/tiny3d.c
+index 4b94641..b79ba31 100644
+--- a/lib/source/tiny3d.c
++++ b/lib/source/tiny3d.c
+@@ -651,14 +651,14 @@ static void put_vertex()
+ 
+ //    if(n_vertex == 0 && off_head_vertex == 0 && off_start_vertex == pos_rsx_vertex) pos_rsx_vertex = (pos_rsx_vertex + 63) & ~63;
+ 
+-    float *f_address_v = NULL;
+-    u32 *u_address_v = NULL;
++    volatile float *f_address_v = NULL;
++    volatile u32 *u_address_v = NULL;
+     if(pos_rsx_vertex > (size_rsx_vertex - 1024)) {tiny_3d_alarm = 1;flag_vertex =(flag_vertex & ~VERTEX_SETPOS) | VERTEX_LOCK; return;}
+ 
+     if(flag_vertex & VERTEX_SETPOS) {
+ 
+         // POSITION
+-        f_address_v = (float*) &(rsx_vertex[pos_rsx_vertex]);
++        f_address_v = (volatile float*) &(rsx_vertex[pos_rsx_vertex]);
+         *f_address_v++ = vertex_data.x;
+         *f_address_v++ = vertex_data.y;
+         *f_address_v++ = vertex_data.z;
+@@ -667,7 +667,7 @@ static void put_vertex()
+ 
+         if(flag_vertex & VERTEX_NORMAL) {
+ 
+-            f_address_v = (float*) &(rsx_vertex[pos_rsx_vertex]);
++            f_address_v = (volatile float*) &(rsx_vertex[pos_rsx_vertex]);
+             *f_address_v++ = vertex_data.nx;
+             *f_address_v++ = vertex_data.ny;
+             *f_address_v++ = vertex_data.nz;
+@@ -677,7 +677,7 @@ static void put_vertex()
+         // FLOAT COLOR
+         if(flag_vertex & VERTEX_SETFCOL) {
+ 
+-            f_address_v = (float*) &(rsx_vertex[pos_rsx_vertex]);
++            f_address_v = (volatile float*) &(rsx_vertex[pos_rsx_vertex]);
+             *f_address_v++ = vertex_data.r;
+             *f_address_v++ = vertex_data.g;
+             *f_address_v++ = vertex_data.b;
+@@ -687,7 +687,7 @@ static void put_vertex()
+         } else if(flag_vertex & VERTEX_SETCOL) {
+ 
+         // UINT32 COLOR
+-            u_address_v = (u32*) &(rsx_vertex[pos_rsx_vertex]);
++            u_address_v = (volatile u32*) &(rsx_vertex[pos_rsx_vertex]);
+             *u_address_v = vertex_data.rgba;
+             pos_rsx_vertex += 4;
+ 
+@@ -696,7 +696,7 @@ static void put_vertex()
+         // UINT32 COLOR (default auto color)
+             vertex_data.rgba = 0xffffffff;
+             flag_vertex |= VERTEX_SETCOL;
+-            u_address_v = (u32*) &(rsx_vertex[pos_rsx_vertex]);
++            u_address_v = (volatile u32*) &(rsx_vertex[pos_rsx_vertex]);
+             *u_address_v = vertex_data.rgba;
+             pos_rsx_vertex += 4;
+ 
+@@ -705,14 +705,14 @@ static void put_vertex()
+         // TEXTURE
+         if(flag_vertex & VERTEX_SETTEXT) {
+ 
+-            f_address_v = (float*) &(rsx_vertex[pos_rsx_vertex]);
++            f_address_v = (volatile float*) &(rsx_vertex[pos_rsx_vertex]);
+             *f_address_v++ = vertex_data.u;
+             *f_address_v++ = vertex_data.v;
+             pos_rsx_vertex += 8;
+ 
+              if(flag_vertex & VERTEX_SETTEXT2) {
+ 
+-                f_address_v = (float*) &(rsx_vertex[pos_rsx_vertex]);
++                f_address_v = (volatile float*) &(rsx_vertex[pos_rsx_vertex]);
+                 *f_address_v++ = vertex_data.u2;
+                 *f_address_v++ = vertex_data.v2;
+                 pos_rsx_vertex += 8;

@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include <net/net.h>
+#include <nfsc/libnfs-raw-nfs.h>
 #include "clients/nfsclient.h"
 #include "config.h"
 #include "fs.h"
@@ -28,8 +29,11 @@ NfsClient::~NfsClient()
 {
 }
 
-int NfsClient::Connect(const std::string &url, const std::string &user, const std::string &pass)
+int NfsClient::NfsConnectAttempt(const std::string &url, int version, int *used_version)
 {
+	if (used_version != nullptr)
+		*used_version = -1;
+
 	nfs = nfs_init_context();
 	if (nfs == nullptr)
 	{
@@ -41,8 +45,22 @@ int NfsClient::Connect(const std::string &url, const std::string &user, const st
 	if (nfsurl == nullptr) {
 		sprintf(response, "%s", nfs_get_error(nfs));
 		nfs_destroy_context(nfs);
+		nfs = nullptr;
 		return 0;
 	}
+
+	// version >= 0: force that NFS version, overriding any version= in the URL.
+	if (version >= 0 && nfs_set_version(nfs, version) != 0)
+	{
+		sprintf(response, "%s", nfs_get_error(nfs));
+		nfs_destroy_url(nfsurl);
+		nfs_destroy_context(nfs);
+		nfs = nullptr;
+		return 0;
+	}
+
+	if (used_version != nullptr)
+		*used_version = nfs_get_version(nfs);
 
 	std::string export_path = std::string(nfsurl->path) + nfsurl->file;
 	int ret = nfs_mount(nfs, nfsurl->server, export_path.c_str());
@@ -58,6 +76,22 @@ int NfsClient::Connect(const std::string &url, const std::string &user, const st
 
 	connected = true;
 	return 1;
+}
+
+int NfsClient::Connect(const std::string &url, const std::string &user, const std::string &pass)
+{
+	int used_version = -1;
+
+	// First try the default / URL-specified NFS version.
+	if (NfsConnectAttempt(url, -1, &used_version))
+		return 1;
+
+	// Some servers (WinNFSd and some older NAS) only speak NFSv3.
+	// Retry explicitly with NFSv3 unless that is what just failed.
+	if (used_version != NFS_V3 && NfsConnectAttempt(url, NFS_V3, nullptr))
+		return 1;
+
+	return 0;
 }
 
 /*

@@ -43,6 +43,7 @@ public:
 	uint32_t SupportedActions();
 
 private:
+	int NfsConnectAttempt(const std::string &url, int version, int *used_version);
 	int _Rmdir(const std::string &ppath);
 	struct nfs_context *nfs;
 	char response[1024];

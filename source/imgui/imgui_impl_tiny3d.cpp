@@ -309,7 +309,7 @@ void ImGui_ImplTiny3D_RenderDrawData(ImDrawData *draw_data)
 			{
 				pcmd->UserCallback(cmd_list, pcmd);
 			}
-			else
+			else if (pcmd->TextureId != 0)
 			{
 				Tiny3DTexture *texture = (Tiny3DTexture *)pcmd->TextureId;
 				tiny3d_SetTexture(0, texture->offset, texture->width, texture->height, texture->pitch, TINY3D_TEX_FORMAT_A8R8G8B8, TEXTURE_LINEAR);
@@ -331,7 +331,7 @@ void ImGui_ImplTiny3D_RenderDrawData(ImDrawData *draw_data)
 					for (int v = 0; v < 3; v++)
 					{
 						u16 index = *((const u16 *)(indices + sizeof(ImDrawIdx) * (idx + v)));
-						const ImDrawVert &vert = vtx_buffer[index];
+						const ImDrawVert &vert = vtx_buffer[pcmd->VtxOffset + index];
 
 						u32 col = vert.col;
 						// ImGui stores RGBA; tiny3d expects RGBA with bytes in big-endian order

@@ -535,7 +535,9 @@ namespace Actions
         }
         else if (confirm_state == CONFIRM_CANCEL)
         {
-            // ps3 has no activity cancel; just skip this file.
+            // Cancel stops the whole transfer: skip this file and abort
+            // every remaining file in the current operation.
+            stop_activity = true;
             confirm_state = CONFIRM_NO;
         }
         pthread_mutex_unlock(&confirm_mutex);

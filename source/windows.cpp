@@ -1336,8 +1336,7 @@ namespace Windows
                     ImGui::SameLine();
                     if (ImGui::Button(lang_strings[STR_CANCEL], ImVec2(120, 0)))
                     {
-                        // ps3 has no activity cancel; PromptOverwrite turns this
-                        // into a skip of just this file.
+                        // Cancel aborts the whole transfer; Skip skips one file.
                         confirm_state = CONFIRM_CANCEL;
                         selected_action = ACTION_NONE;
                         SetModalMode(false);

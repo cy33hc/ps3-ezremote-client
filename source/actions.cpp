@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <sys/thread.h>
 #include <sys/systime.h>
 #include <lexbor/html/parser.h>
@@ -27,9 +28,30 @@
 #include "pkg_header.h"
 #include "actions.h"
 #include "zip_util.h"
+#include "remote_pool.h"
 
 namespace Actions
 {
+    // Worker-thread connection guard. All action helpers read
+    // RemotePool::CurrentClient(), so a disconnect cannot invalidate the
+    // client while a background operation is running.
+    struct ThreadClient
+    {
+        std::shared_ptr<RemoteClient> held;
+
+        ThreadClient()
+        {
+            if (remote_settings != nullptr)
+                held = RemotePool::AcquireShared(*remote_settings);
+            RemotePool::SetThreadClient(held.get());
+        }
+
+        ~ThreadClient()
+        {
+            RemotePool::SetThreadClient(nullptr);
+        }
+    };
+
     static int FtpCallback(int64_t xfered, void *arg)
     {
         bytes_transfered = xfered;
@@ -67,9 +89,14 @@ namespace Actions
 
     void RefreshRemoteFiles(bool apply_filter)
     {
-        if (!remoteclient->Ping())
+        // The null check also protects callers that run before the console
+        // ever connected.
+        if (RemotePool::CurrentClient() == nullptr)
+            return;
+
+        if (!RemotePool::CurrentClient()->Ping())
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return;
         }
@@ -79,7 +106,7 @@ namespace Actions
         remote_files.clear();
         if (strlen(remote_filter) > 0 && apply_filter)
         {
-            std::vector<DirEntry> temp_files = remoteclient->ListDir(remote_directory);
+            std::vector<DirEntry> temp_files = RemotePool::CurrentClient()->ListDir(remote_directory);
             std::string lower_filter = Util::ToLower(remote_filter);
             for (std::vector<DirEntry>::iterator it = temp_files.begin(); it != temp_files.end();)
             {
@@ -94,7 +121,7 @@ namespace Actions
         }
         else
         {
-            remote_files = remoteclient->ListDir(remote_directory);
+            remote_files = RemotePool::CurrentClient()->ListDir(remote_directory);
         }
         DirEntry::Sort(remote_files);
     }
@@ -137,9 +164,12 @@ namespace Actions
         if (!entry.isDir)
             return;
 
-        if (!remoteclient->Ping())
+        if (RemotePool::CurrentClient() == nullptr)
+            return;
+
+        if (!RemotePool::CurrentClient()->Ping())
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return;
         }
@@ -187,7 +217,7 @@ namespace Actions
 
     void HandleRefreshRemoteFiles()
     {
-        if (remoteclient != nullptr)
+        if (RemotePool::CurrentClient() != nullptr)
         {
             int prev_count = remote_files.size();
             RefreshRemoteFiles(false);
@@ -217,15 +247,15 @@ namespace Actions
         sprintf(status_message, "%s", "");
         std::string folder = std::string(new_folder);
         folder = Util::Rtrim(Util::Trim(folder, " "), "/");
-        std::string path = remoteclient->GetPath(remote_directory, folder.c_str());
-        if (remoteclient->Mkdir(path.c_str()))
+        std::string path = RemotePool::CurrentClient()->GetPath(remote_directory, folder.c_str());
+        if (RemotePool::CurrentClient()->Mkdir(path.c_str()))
         {
             RefreshRemoteFiles(false);
             sprintf(remote_file_to_select, "%s", folder.c_str());
         }
         else
         {
-            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], remoteclient->LastResponse());
+            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
         }
     }
 
@@ -246,14 +276,14 @@ namespace Actions
         std::string new_name = std::string(new_path);
         new_name = Util::Rtrim(Util::Trim(new_name, " "), "/");
         std::string path = FS::GetPath(remote_directory, new_name);
-        if (remoteclient->Rename(old_path, path.c_str()))
+        if (RemotePool::CurrentClient()->Rename(old_path, path.c_str()))
         {
             RefreshRemoteFiles(false);
             sprintf(remote_file_to_select, "%s", new_name.c_str());
         }
         else
         {
-            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], remoteclient->LastResponse());
+            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
         }
     }
 
@@ -288,7 +318,15 @@ namespace Actions
 
     void *DeleteSelectedRemotesFilesThread(void *argp)
     {
-        if (remoteclient->Ping())
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
+
+        if (RemotePool::CurrentClient()->Ping())
         {
             std::vector<DirEntry> files;
             if (multi_selected_remote_files.size() > 0)
@@ -299,13 +337,13 @@ namespace Actions
             for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
             {
                 if (it->isDir)
-                    remoteclient->Rmdir(it->path, true);
+                    RemotePool::CurrentClient()->Rmdir(it->path, true);
                 else
                 {
                     sprintf(activity_message, "%s %s", lang_strings[STR_DELETING], it->path.c_str());
-                    if (!remoteclient->Delete(it->path))
+                    if (!RemotePool::CurrentClient()->Delete(it->path))
                     {
-                        sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], remoteclient->LastResponse());
+                        sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
                     }
                 }
             }
@@ -357,7 +395,7 @@ namespace Actions
     // previous attempt was interrupted. The partial file is kept on failure.
     static int DownloadFileResumable(const char *src, const char *dest, uint64_t total_size)
     {
-        RemoteClient *client = remoteclient;
+        RemoteClient *client = RemotePool::CurrentClient();
         std::string dest_path = dest;
         std::string part = PartialPath(dest_path);
         int attempts = transfer_retries + 1;
@@ -413,12 +451,309 @@ namespace Actions
         return 0;
     }
 
+    // ---- Parallel chunked download ----
+    //
+    // Splits the file into sections and downloads them concurrently, each
+    // section through its own pooled connection. Per-section progress is
+    // persisted in a sidecar state file (one uint64 per section) so an
+    // interrupted run resumes without re-downloading finished sections.
+
+    struct ParallelSection
+    {
+        std::string src;
+        std::string part;
+        std::string state;
+        uint64_t start;
+        uint64_t end;
+        uint64_t done;   // bytes of this section already present in the part file
+        int index;
+        int result;      // 1 when the section completed
+    };
+
+    // Every block is one HTTP range request (or one FTP REST+RETR), so small
+    // blocks pay that per-request setup far too often. 4 MB keeps the number
+    // of requests low without a large per-thread buffer.
+#define PARALLEL_DOWNLOAD_CHUNK_SIZE (4 * 1024 * 1024)
+
+    static pthread_mutex_t parallel_mutex = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t parallel_progress = 0;
+
+    static void ParallelProgressAdd(uint64_t bytes)
+    {
+        pthread_mutex_lock(&parallel_mutex);
+        parallel_progress += bytes;
+        bytes_transfered = (int64_t)parallel_progress;
+        pthread_mutex_unlock(&parallel_mutex);
+    }
+
+    static void ParallelSetRetryMessage(int retry, int total_retries)
+    {
+        pthread_mutex_lock(&parallel_mutex);
+        SetRetryMessage(retry, total_retries);
+        pthread_mutex_unlock(&parallel_mutex);
+    }
+
+    static void *ParallelDownloadSectionThread(void *arg)
+    {
+        ParallelSection *section = (ParallelSection *)arg;
+        section->result = 0;
+
+        // Each section downloads through its own pooled connection.
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+            return nullptr;
+
+        RemoteClient *client = RemotePool::CurrentClient();
+
+        const uint64_t chunk_size = PARALLEL_DOWNLOAD_CHUNK_SIZE;
+        char *buffer = (char *)malloc(chunk_size);
+        if (buffer == nullptr)
+            return nullptr;
+
+        FILE *f = FS::OpenUpdate(section->part);
+        if (f == nullptr)
+        {
+            free(buffer);
+            return nullptr;
+        }
+
+        // Optional progress sidecar. When it cannot be opened the section
+        // still downloads, it just cannot resume across runs.
+        FILE *state_f = FS::OpenUpdate(section->state);
+
+        uint64_t section_size = section->end - section->start;
+        uint64_t done = section->done;
+        int attempts = transfer_retries + 1;
+
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            if (stop_activity)
+                break;
+
+            uint64_t offset = section->start + done;
+            // Writes are sequential within the section, so the file position
+            // only has to be set once per attempt (or after a retry).
+            if (FS::Seek(f, offset) != 0)
+                break;
+
+            while (offset < section->end)
+            {
+                if (stop_activity)
+                    break;
+
+                uint64_t to_read = MIN((uint64_t)chunk_size, section->end - offset);
+                if (client->GetRange(section->src, buffer, to_read, offset) != 1)
+                    break; // retry the section from its last valid offset
+
+                if (FS::Write(f, buffer, (uint32_t)to_read) != (int)to_read)
+                    break;
+                fflush(f);
+
+                offset += to_read;
+                done = offset - section->start;
+
+                if (state_f != nullptr)
+                {
+                    FS::Seek(state_f, (uint64_t)section->index * 8);
+                    fwrite(&done, sizeof(done), 1, state_f);
+                    fflush(state_f);
+                }
+
+                ParallelProgressAdd(to_read);
+            }
+
+            if (done == section_size)
+            {
+                section->result = 1;
+                break;
+            }
+
+            if (stop_activity)
+                break;
+
+            if (attempt + 1 < attempts)
+            {
+                ParallelSetRetryMessage(attempt + 1, transfer_retries);
+                sysUsleep(1000000);
+            }
+        }
+
+        FS::Close(f);
+        if (state_f != nullptr)
+            FS::Close(state_f);
+        free(buffer);
+        return nullptr;
+    }
+
+    static int DownloadFileParallel(const char *src, const char *dest, uint64_t total_size)
+    {
+        std::string dest_path = dest;
+        std::string part = PartialPath(dest_path);
+        std::string state = part + ".state";
+
+        int num_sections = parallel_download_threads;
+        if (num_sections < 1)
+            num_sections = 1;
+        if (num_sections > MAX_PARALLEL_DOWNLOAD_THREADS)
+            num_sections = MAX_PARALLEL_DOWNLOAD_THREADS;
+
+        uint64_t base_size = total_size / num_sections;
+        uint64_t remainder = total_size % num_sections;
+
+        FS::MkDirs(dest_path, true);
+
+        // Resume when a previous parallel run left a valid state file and a
+        // part file pre-allocated to the full size.
+        std::vector<uint64_t> done(num_sections, 0);
+        bool resume = false;
+        if (FS::GetSize(state) == (int64_t)(num_sections * 8) && FS::GetSize(part) == (int64_t)total_size)
+        {
+            FILE *f = FS::OpenRead(state);
+            if (f != nullptr)
+            {
+                resume = true;
+                for (int i = 0; i < num_sections; i++)
+                {
+                    uint64_t section_size = base_size + ((uint64_t)i < remainder ? 1 : 0);
+                    uint64_t value = 0;
+                    if (fread(&value, sizeof(value), 1, f) != 1)
+                        value = 0;
+                    done[i] = MIN(value, section_size);
+                }
+                FS::Close(f);
+            }
+        }
+
+        if (!resume)
+        {
+            // No valid state file: start over. Any leftover part file is
+            // discarded — a parallel part file is pre-allocated to the full
+            // size, so its length says nothing about which bytes are valid.
+            // (The state file is the only source of truth for resume.)
+            FS::Rm(state);
+            FS::Rm(part);
+
+            // Pre-allocate the part file to the full size so the section
+            // threads can write at arbitrary offsets without extending the
+            // file concurrently. truncate() asks the filesystem to claim the
+            // extent directly; writing a byte past the end instead forces it
+            // to fill the entire file with zeros first, which on a slow
+            // filesystem can cost as much time as the download itself.
+            bool preallocated = false;
+            if (total_size > 0 &&
+                truncate(part.c_str(), (off_t)total_size) == 0 &&
+                FS::GetSize(part) == (int64_t)total_size)
+            {
+                preallocated = true;
+            }
+
+            if (!preallocated)
+            {
+                FILE *f = FS::Create(part);
+                if (f != nullptr)
+                {
+                    if (total_size > 0)
+                    {
+                        FS::Seek(f, total_size - 1);
+                        fputc(0, f);
+                    }
+                    fflush(f);
+                    FS::Close(f);
+                }
+            }
+
+            if (FS::GetSize(part) != (int64_t)total_size)
+            {
+                // The filesystem would not extend the file. Fall back to the
+                // single-stream resumable download.
+                FS::Rm(part);
+                return DownloadFileResumable(src, dest, total_size);
+            }
+
+            // Write the zeroed state file.
+            FILE *f = FS::Create(state);
+            if (f != nullptr)
+            {
+                uint64_t zero = 0;
+                for (int i = 0; i < num_sections; i++)
+                    fwrite(&zero, sizeof(zero), 1, f);
+                fflush(f);
+                FS::Close(f);
+            }
+        }
+
+        uint64_t already = 0;
+        for (int i = 0; i < num_sections; i++)
+            already += done[i];
+
+        if (already > 0)
+            SetResumeMessage(already);
+        else
+            retry_message[0] = '\0';
+
+        pthread_mutex_lock(&parallel_mutex);
+        parallel_progress = already;
+        bytes_transfered = (int64_t)already;
+        pthread_mutex_unlock(&parallel_mutex);
+
+        std::vector<ParallelSection> sections(num_sections);
+        uint64_t offset = 0;
+        for (int i = 0; i < num_sections; i++)
+        {
+            uint64_t section_size = base_size + ((uint64_t)i < remainder ? 1 : 0);
+            sections[i].src = src;
+            sections[i].part = part;
+            sections[i].state = state;
+            sections[i].start = offset;
+            sections[i].end = offset + section_size;
+            sections[i].done = done[i];
+            sections[i].index = i;
+            sections[i].result = 0;
+            offset += section_size;
+        }
+
+        pthread_t threads[MAX_PARALLEL_DOWNLOAD_THREADS];
+        int spawned = 0;
+        for (int i = 0; i < num_sections; i++)
+        {
+            if (pthread_create(&threads[spawned], NULL, ParallelDownloadSectionThread, &sections[i]) != 0)
+                sections[i].result = 0; // leave this section failed
+            else
+                spawned++;
+        }
+
+        for (int i = 0; i < spawned; i++)
+            pthread_join(threads[i], NULL);
+
+        bool all_done = true;
+        for (int i = 0; i < num_sections; i++)
+        {
+            if (sections[i].result != 1)
+            {
+                all_done = false;
+                break;
+            }
+        }
+
+        if (all_done)
+        {
+            int ret = FS::Move(part, dest_path) ? 1 : 0;
+            if (ret)
+                FS::Rm(state);
+            retry_message[0] = '\0';
+            return ret;
+        }
+
+        // Keep the part file and state file so the next run can resume.
+        return 0;
+    }
+
     // Uploads through "<dest>.part" and resumes from the remote temporary
     // file's current size when the client supports offset writes. The partial
     // remote file is kept on failure.
     static int UploadFileResumable(const char *src, const char *dest, uint64_t total_size)
     {
-        RemoteClient *client = remoteclient;
+        RemoteClient *client = RemotePool::CurrentClient();
         std::string part = PartialPath(dest);
         int attempts = transfer_retries + 1;
         retry_message[0] = '\0';
@@ -548,18 +883,18 @@ namespace Actions
     {
         int ret;
         retry_message[0] = '\0';
-        if (!remoteclient->Ping())
+        if (!RemotePool::CurrentClient()->Ping())
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return 0;
         }
 
-        if (OverwriteType() == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
         {
             PromptOverwrite(dest);
         }
-        else if (OverwriteType() == OVERWRITE_NONE && remoteclient->FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -573,10 +908,10 @@ namespace Actions
             prev_tick = Util::GetTick();
 
             int64_t local_size = FS::GetSize(src);
-            if (local_size > (int64_t)resume_file_size && remoteclient->SupportsResumeUpload(dest))
+            if (local_size > (int64_t)resume_file_size && RemotePool::CurrentClient()->SupportsResumeUpload(dest))
                 return UploadFileResumable(src, dest, (uint64_t)local_size);
 
-            return remoteclient->Put(src, dest);
+            return RemotePool::CurrentClient()->Put(src, dest);
         }
 
         return 1;
@@ -592,7 +927,7 @@ namespace Actions
         {
             int err;
             std::vector<DirEntry> entries = FS::ListDir(src.path, &err);
-            remoteclient->Mkdir(dest);
+            RemotePool::CurrentClient()->Mkdir(dest);
             for (int i = 0; i < entries.size(); i++)
             {
                 if (stop_activity)
@@ -607,7 +942,7 @@ namespace Actions
                     if (entries[i].name == "..")
                         continue;
 
-                    remoteclient->Mkdir(new_path);
+                    RemotePool::CurrentClient()->Mkdir(new_path);
                     ret = Upload(entries[i], new_path);
                     if (ret <= 0)
                     {
@@ -653,6 +988,17 @@ namespace Actions
 
     void *UploadFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            activity_inprogess = false;
+            file_transfering = false;
+            multi_selected_local_files.clear();
+            Windows::SetModalMode(false);
+            selected_action = ACTION_REFRESH_REMOTE_FILES;
+            return nullptr;
+        }
+
         SnapshotOverwrite();
         file_transfering = true;
         std::vector<DirEntry> files;
@@ -700,9 +1046,9 @@ namespace Actions
     {
         bytes_transfered = 0;
         prev_tick = Util::GetTick();
-        if (!remoteclient->Size(src, &bytes_to_download))
+        if (!RemotePool::CurrentClient()->Size(src, &bytes_to_download))
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return 0;
         }
@@ -724,10 +1070,14 @@ namespace Actions
         {
             prev_tick = Util::GetTick();
 
-            if (bytes_to_download > (int64_t)resume_file_size && bytes_to_download > 0 && remoteclient->SupportsRange(src))
+            if (bytes_to_download > (int64_t)resume_file_size && bytes_to_download > 0 && RemotePool::CurrentClient()->SupportsRange(src))
+            {
+                if (parallel_download_threads > 1)
+                    return DownloadFileParallel(src, dest, (uint64_t)bytes_to_download);
                 return DownloadFileResumable(src, dest, (uint64_t)bytes_to_download);
+            }
 
-            return remoteclient->Get(dest, src);
+            return RemotePool::CurrentClient()->Get(dest, src);
         }
 
         return 1;
@@ -742,7 +1092,7 @@ namespace Actions
         if (src.isDir)
         {
             int err;
-            std::vector<DirEntry> entries = remoteclient->ListDir(src.path);
+            std::vector<DirEntry> entries = RemotePool::CurrentClient()->ListDir(src.path);
             FS::MkDirs(dest);
             for (int i = 0; i < entries.size(); i++)
             {
@@ -800,6 +1150,17 @@ namespace Actions
 
     void *DownloadFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            file_transfering = false;
+            activity_inprogess = false;
+            multi_selected_remote_files.clear();
+            Windows::SetModalMode(false);
+            selected_action = ACTION_REFRESH_LOCAL_FILES;
+            return nullptr;
+        }
+
         SnapshotOverwrite();
         file_transfering = true;
         std::vector<DirEntry> files;
@@ -850,11 +1211,11 @@ namespace Actions
         sprintf(local_file, "%s/%s.pkg", temp_folder, header->content_id);
 
         sprintf(activity_message, "%s %s to %s", lang_strings[STR_DOWNLOADING], filename.c_str(), local_file);
-        remoteclient->Size(filename, &bytes_to_download);
+        RemotePool::CurrentClient()->Size(filename, &bytes_to_download);
         bytes_transfered = 0;
         prev_tick = Util::GetTick();
         file_transfering = true;
-        int ret = remoteclient->Get(local_file, filename);
+        int ret = RemotePool::CurrentClient()->Get(local_file, filename);
         if (ret == 0)
             return 0;
 
@@ -866,6 +1227,15 @@ namespace Actions
 
     void *InstallRemotePkgsThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            activity_inprogess = false;
+            multi_selected_remote_files.clear();
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
+
         int failed = 0;
         int success = 0;
         int skipped = 0;
@@ -925,7 +1295,7 @@ namespace Actions
                     PKGHeader header;
                     memset(&header, 0, sizeof(header));
 
-                    if (remoteclient->Head(it->path, (void *)&header, sizeof(header)) == 0)
+                    if (RemotePool::CurrentClient()->Head(it->path, (void *)&header, sizeof(header)) == 0)
                         failed++;
                     else
                     {
@@ -1147,7 +1517,17 @@ namespace Actions
 
     void *ExtractRemoteZipThread(void *argp)
     {
-        
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            file_transfering = false;
+            activity_inprogess = false;
+            multi_selected_remote_files.clear();
+            Windows::SetModalMode(false);
+            selected_action = ACTION_REFRESH_LOCAL_FILES;
+            return nullptr;
+        }
+
         FS::MkDirs(extract_zip_folder);
         std::vector<DirEntry> files;
         if (multi_selected_remote_files.size() > 0)
@@ -1161,7 +1541,7 @@ namespace Actions
                 break;
             if (!it->isDir)
             {
-                int ret = ZipUtil::Extract(*it, extract_zip_folder, remoteclient);
+                int ret = ZipUtil::Extract(*it, extract_zip_folder, RemotePool::CurrentClient());
                 if (ret == 0)
                 {
                     sprintf(status_message, "%s %s", lang_strings[STR_FAILED_TO_EXTRACT], it->name.c_str());
@@ -1363,63 +1743,56 @@ namespace Actions
         */
     }
 
-    void Connect()
+    RemoteClient *CreateRemoteClient(RemoteSettings *settings)
     {
-        CONFIG::SaveConfig();
+        if (strncmp(settings->server, "https://", 8) == 0 || strncmp(settings->server, "http://", 7) == 0)
+        {
+            if (strcmp(settings->http_server_type, HTTP_SERVER_APACHE) == 0)
+                return new ApacheClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_MS_IIS) == 0)
+                return new IISClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_NGINX) == 0)
+                return new NginxClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_NPX_SERVE) == 0)
+                return new NpxServeClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_RCLONE) == 0)
+                return new RCloneClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_ARCHIVEORG) == 0)
+                return new ArchiveOrgClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_MYRIENT) == 0)
+                return new MyrientClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_GITHUB) == 0)
+                return new GithubClient();
+            return nullptr;
+        }
 
-        /*
-        if (strncmp(remote_settings->server, GOOGLE_DRIVE_BASE_URL, strlen(GOOGLE_DRIVE_BASE_URL)) == 0)
-        {
-            remoteclient = new GDriveClient();
-            remoteclient->Connect("", "", "");
-        }
-        */
-        if (strncmp(remote_settings->server, "https://", 8) == 0 || strncmp(remote_settings->server, "http://", 7) == 0)
-        {
-            if (strcmp(remote_settings->http_server_type, HTTP_SERVER_APACHE) == 0)
-                remoteclient = new ApacheClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_MS_IIS) == 0)
-                remoteclient = new IISClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_NGINX) == 0)
-                remoteclient = new NginxClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_NPX_SERVE) == 0)
-                remoteclient = new NpxServeClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_RCLONE) == 0)
-                remoteclient = new RCloneClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_ARCHIVEORG) == 0)
-                remoteclient = new ArchiveOrgClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_MYRIENT) == 0)
-                remoteclient = new MyrientClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_GITHUB) == 0)
-                remoteclient = new GithubClient();
-        }
-        else if (strncmp(remote_settings->server, "webdavs://", 10) == 0 || strncmp(remote_settings->server, "webdav://", 9) == 0)
-        {
-            remoteclient = new WebDAVClient();
-        }
-        else if (strncmp(remote_settings->server, "smb://", 6) == 0)
-        {
-            remoteclient = new SmbClient();
-        }
-        else if (strncmp(remote_settings->server, "ftp://", 6) == 0)
+        if (strncmp(settings->server, "webdavs://", 10) == 0 || strncmp(settings->server, "webdav://", 9) == 0)
+            return new WebDAVClient();
+
+        if (strncmp(settings->server, "smb://", 6) == 0)
+            return new SmbClient();
+
+        if (strncmp(settings->server, "ftp://", 6) == 0)
         {
             FtpClient *client = new FtpClient();
             client->SetConnmode(FtpClient::pasv);
             client->SetCallbackBytes(1);
             client->SetCallbackXferFunction(FtpCallback);
-            remoteclient = client;
+            return client;
         }
-        else if (strncmp(remote_settings->server, "nfs://", 6) == 0)
-        {
-            remoteclient = new NfsClient();
-        }
-        /*
-        else if (strncmp(remote_settings->server, "sftp://", 7) == 0)
-        {
-            remoteclient = new SFTPClient();
-        }
-        */
-        else
+
+        if (strncmp(settings->server, "nfs://", 6) == 0)
+            return new NfsClient();
+
+        return nullptr;
+    }
+
+    void Connect()
+    {
+        CONFIG::SaveConfig();
+
+        remoteclient = CreateRemoteClient(remote_settings);
+        if (remoteclient == nullptr)
         {
             sprintf(status_message, "%s", lang_strings[STR_PROTOCOL_NOT_SUPPORTED]);
             selected_action = ACTION_NONE;
@@ -1438,12 +1811,9 @@ namespace Actions
         else
         {
             sprintf(status_message, "%s - %s", lang_strings[STR_FAIL_TIMEOUT_MSG], remoteclient->LastResponse());
-            if (remoteclient != nullptr)
-            {
-                remoteclient->Quit();
-                delete remoteclient;
-                remoteclient = nullptr;
-            }
+            remoteclient->Quit();
+            delete remoteclient;
+            remoteclient = nullptr;
         }
         if (selected_action != ACTION_APPLY_REMOTE_NATIVE_FILTER)
             selected_action = ACTION_NONE;
@@ -1461,6 +1831,13 @@ namespace Actions
             delete remoteclient;
             remoteclient = nullptr;
         }
+
+        // Drop the site's idle pooled connections too, so a later connect
+        // starts from a clean session instead of reusing a stale one.
+        // Connections still checked out by a running worker are untouched
+        // and return to the pool when the worker releases them.
+        if (remote_settings != nullptr)
+            RemotePool::ClearFor(*remote_settings);
     }
 
     void SelectAllLocalFiles()
@@ -1484,9 +1861,9 @@ namespace Actions
     void *KeepAliveThread(void *argp)
     {
         long idle;
-        while (remoteclient != nullptr && remoteclient->clientType() == CLIENT_TYPE_FTP && remoteclient->IsConnected())
+        while (RemotePool::CurrentClient() != nullptr && RemotePool::CurrentClient()->clientType() == CLIENT_TYPE_FTP && RemotePool::CurrentClient()->IsConnected())
         {
-            FtpClient *client = (FtpClient *)remoteclient;
+            FtpClient *client = (FtpClient *)RemotePool::CurrentClient();
             idle = client->GetIdleTime();
             if (idle > 60000000)
             {
@@ -1752,11 +2129,11 @@ namespace Actions
     int CopyOrMoveRemoteFile(const std::string &src, const std::string &dest, bool isCopy)
     {
         int ret;
-        if (OverwriteType() == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
         {
             PromptOverwrite(dest.c_str());
         }
-        else if (OverwriteType() == OVERWRITE_NONE && remoteclient->FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -1769,15 +2146,26 @@ namespace Actions
         {
             prev_tick = Util::GetTick();
             if (isCopy)
-                return remoteclient->Copy(src, dest);
+                return RemotePool::CurrentClient()->Copy(src, dest);
             else
-                return remoteclient->Move(src, dest);
+                return RemotePool::CurrentClient()->Move(src, dest);
         }
         return 1;
     }
 
     void *MoveRemoteFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            activity_inprogess = false;
+            file_transfering = false;
+            remote_paste_files.clear();
+            Windows::SetModalMode(false);
+            selected_action = ACTION_REFRESH_REMOTE_FILES;
+            return nullptr;
+        }
+
         SnapshotOverwrite();
         file_transfering = false;
         for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
@@ -1834,8 +2222,8 @@ namespace Actions
         if (src.isDir)
         {
             int err;
-            std::vector<DirEntry> entries = remoteclient->ListDir(src.path);
-            remoteclient->Mkdir(dest);
+            std::vector<DirEntry> entries = RemotePool::CurrentClient()->ListDir(src.path);
+            RemotePool::CurrentClient()->Mkdir(dest);
             for (int i = 0; i < entries.size(); i++)
             {
                 if (stop_activity)
@@ -1850,7 +2238,7 @@ namespace Actions
                     if (entries[i].name == "..")
                         continue;
 
-                    remoteclient->Mkdir(new_path);
+                    RemotePool::CurrentClient()->Mkdir(new_path);
                     ret = CopyRemotePath(entries[i], new_path);
                     if (ret <= 0)
                     {
@@ -1895,6 +2283,17 @@ namespace Actions
 
     void *CopyRemoteFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            activity_inprogess = false;
+            file_transfering = false;
+            remote_paste_files.clear();
+            Windows::SetModalMode(false);
+            selected_action = ACTION_REFRESH_REMOTE_FILES;
+            return nullptr;
+        }
+
         SnapshotOverwrite();
         file_transfering = false;
         for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
@@ -1994,7 +2393,7 @@ namespace Actions
         int i = 1;
         while (true)
         {
-            if (!remoteclient->FileExists(temp_file))
+            if (!RemotePool::CurrentClient()->FileExists(temp_file))
                 break;
             temp_file = new_file + "." + Util::ToString(i);
             i++;
@@ -2005,7 +2404,7 @@ namespace Actions
         std::string local_tmp = std::string(DATA_PATH) + "/" + Util::ToString(sec);
         FILE *f = FS::Create(local_tmp);
         FS::Close(f);
-        remoteclient->Put(local_tmp, temp_file);
+        RemotePool::CurrentClient()->Put(local_tmp, temp_file);
         FS::Rm(local_tmp);
         RefreshRemoteFiles(false);
         sprintf(remote_file_to_select, "%s", temp_file.c_str());

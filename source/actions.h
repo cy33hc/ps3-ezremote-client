@@ -2,6 +2,8 @@
 #define ACTIONS_H
 
 #include "common.h"
+#include "clients/remote_client.h"
+#include "config.h"
 
 extern "C" {
 #include <pthread.h>
@@ -86,6 +88,11 @@ static pthread_t ftp_keep_alive_thid;
 
 namespace Actions
 {
+
+    // Builds the client matching the site's protocol without connecting;
+    // returns nullptr for unsupported protocols. Used by the connection pool
+    // and by Actions::Connect().
+    RemoteClient *CreateRemoteClient(RemoteSettings *settings);
 
     void RefreshLocalFiles(bool apply_filter);
     void RefreshRemoteFiles(bool apply_filter);

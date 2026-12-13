@@ -56,8 +56,13 @@
 
 #define CONFIG_RESUME_FILE_SIZE "resume_file_size"
 #define CONFIG_TRANSFER_RETRIES "transfer_retries"
+#define CONFIG_PARALLEL_DOWNLOAD_THREADS "parallel_download_threads"
 #define DEFAULT_RESUME_FILE_SIZE (100 * 1024 * 1024)
 #define DEFAULT_TRANSFER_RETRIES 3
+#define DEFAULT_PARALLEL_DOWNLOAD_THREADS 2
+// The pool allows 8 checked-out connections per site. The calling download
+// thread holds one, so worker threads are capped below that.
+#define MAX_PARALLEL_DOWNLOAD_THREADS 7
 
 #define HTTP_SERVER_APACHE "Apache"
 #define HTTP_SERVER_MS_IIS "Microsoft IIS"
@@ -115,6 +120,7 @@ extern PackageUrlInfo install_pkg_url;
 extern int max_edit_file_size;
 extern int resume_file_size;
 extern int transfer_retries;
+extern int parallel_download_threads;
 extern unsigned char cipher_key[32];
 extern unsigned char cipher_iv[16];
 extern bool show_hidden_files;

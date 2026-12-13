@@ -181,6 +181,7 @@ char lang_strings[LANG_STRINGS_NUM][LANG_STR_SIZE] = {
 	"Resuming previous download",																			// STR_RESUMING_DOWNLOAD
 	"Skip",																								// STR_SKIP
 	"Always overwrite",																						// STR_ALWAYS_OVERWRITE
+	"Parallel download threads",																				// STR_PARALLEL_DOWNLOADS
 };
 
 bool needs_extended_font = false;

@@ -18,6 +18,7 @@
 #include "lang.h"
 #include "fs.h"
 #include "pkg_header.h"
+#include "remote_pool.h"
 
 static BaseClient *playstation_client;
 
@@ -72,12 +73,13 @@ namespace INSTALLER
 		snprintf(rap_path, sizeof(rap_path) - 1, "%s/%s.rap", temp_folder, header->content_id);
 		snprintf(rif_path, sizeof(rif_path) - 1, "%s/%s.rif", temp_folder, header->content_id);
 
-		if (remoteclient == nullptr)
+		RemoteClient *client = RemotePool::CurrentClient();
+		if (client == nullptr)
 			return 0;
 
-		if (remoteclient->FileExists(rap_url))
+		if (client->FileExists(rap_url))
 		{
-			ret = remoteclient->Get(rap_path, rap_url);
+			ret = client->Get(rap_path, rap_url);
 			if (ret == 0)
 				return 0;
 			return 1;
@@ -85,18 +87,18 @@ namespace INSTALLER
 		else
 		{
 			snprintf(rap_url, sizeof(rap_url) - 1, "%s/exdata/%s.rap", remot_pkg_dir.c_str(), header->content_id);
-			if (remoteclient->FileExists(rap_url))
+			if (client->FileExists(rap_url))
 			{
-				ret = remoteclient->Get(rap_path, rap_url);
+				ret = client->Get(rap_path, rap_url);
 				if (ret == 0)
 					return 0;
 				return 1;
 			}
 		}
 
-		if (remoteclient->FileExists(rif_url))
+		if (client->FileExists(rif_url))
 		{
-			ret = remoteclient->Get(rif_path, rif_url);
+			ret = client->Get(rif_path, rif_url);
 			if (ret == 0)
 				return 0;
 			return 1;
@@ -104,9 +106,9 @@ namespace INSTALLER
 		else
 		{
 			snprintf(rif_url, sizeof(rif_url) - 1, "%s/exdata/%s.rif", remot_pkg_dir.c_str(), header->content_id);
-			if (remoteclient->FileExists(rif_url))
+			if (client->FileExists(rif_url))
 			{
-				ret = remoteclient->Get(rif_path, rif_url);
+				ret = client->Get(rif_path, rif_url);
 				if (ret == 0)
 					return 0;
 				return 1;
@@ -118,8 +120,9 @@ namespace INSTALLER
 
 	std::string getRemoteUrl(const std::string path, bool encodeUrl)
 	{
-		if (strlen(remote_settings->username) == 0 && strlen(remote_settings->password) == 0 &&
-			(remoteclient->clientType() == CLIENT_TYPE_WEBDAV || remoteclient->clientType() == CLIENT_TYPE_HTTP_SERVER))
+		if (RemotePool::CurrentClient() != nullptr &&
+			strlen(remote_settings->username) == 0 && strlen(remote_settings->password) == 0 &&
+			(RemotePool::CurrentClient()->clientType() == CLIENT_TYPE_WEBDAV || RemotePool::CurrentClient()->clientType() == CLIENT_TYPE_HTTP_SERVER))
 		{
 			std::string full_url = WebDAVClient::GetHttpUrl(remote_settings->server + path);
 			size_t scheme_pos = full_url.find("://");
@@ -142,8 +145,9 @@ namespace INSTALLER
 
 	bool canInstallRemotePkg(const std::string &url)
 	{
-		if (strlen(remote_settings->username) == 0 && strlen(remote_settings->password) == 0 &&
-			(remoteclient->clientType() == CLIENT_TYPE_WEBDAV || remoteclient->clientType() == CLIENT_TYPE_HTTP_SERVER))
+		if (RemotePool::CurrentClient() != nullptr &&
+			strlen(remote_settings->username) == 0 && strlen(remote_settings->password) == 0 &&
+			(RemotePool::CurrentClient()->clientType() == CLIENT_TYPE_WEBDAV || RemotePool::CurrentClient()->clientType() == CLIENT_TYPE_HTTP_SERVER))
 		{
 			return true;
 		}

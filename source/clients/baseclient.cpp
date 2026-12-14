@@ -1,5 +1,6 @@
 #include <fstream>
 #include <cstdio>
+#include <cinttypes>
 #include <unistd.h>
 #include <curl/curl.h>
 #include <sys/time.h>
@@ -215,13 +216,18 @@ int BaseClient::GetRange(const std::string &path, void *buffer, uint64_t size, u
     CHTTPClient::HeadersMap headers;
 
     char range_header[128];
-    sprintf(range_header, "bytes=%lu-%lu", offset, offset + size - 1);
+    sprintf(range_header, "bytes=%" PRIu64 "-%" PRIu64, offset, offset + size - 1);
     headers["Range"] = range_header;
 
     RangeBufferSink sink;
     sink.buffer = buffer;
     sink.capacity = size;
     sink.written = 0;
+
+    // Keep any progress callback previously installed by Get() on this
+    // (possibly pooled) client from writing chunk progress into the global
+    // bytes_transfered while this range request runs.
+    client->SetProgressFnCallback(&range_progress_sink, DownloadProgressCallback);
 
     std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
     if (!client->Get(encoded_url, headers, res, (void *)RangeBufferWriteCallback, &sink))

@@ -31,8 +31,6 @@ std::set<std::string> image_file_extensions;
 std::map<std::string, RemoteSettings> site_settings;
 PackageUrlInfo install_pkg_url;
 int max_edit_file_size;
-int resume_file_size;
-int transfer_retries;
 bool show_hidden_files;
 char temp_folder[256];
 std::map<std::string, PS3Account> ps3_accounts;
@@ -185,18 +183,6 @@ namespace CONFIG
         max_edit_file_size = ReadInt(CONFIG_GLOBAL, CONFIG_MAX_EDIT_FILE_SIZE, MAX_EDIT_FILE_SIZE);
         WriteInt(CONFIG_GLOBAL, CONFIG_MAX_EDIT_FILE_SIZE, max_edit_file_size);
 
-        resume_file_size = ReadInt(CONFIG_GLOBAL, CONFIG_RESUME_FILE_SIZE, DEFAULT_RESUME_FILE_SIZE);
-        if (resume_file_size < 0)
-            resume_file_size = DEFAULT_RESUME_FILE_SIZE;
-        WriteInt(CONFIG_GLOBAL, CONFIG_RESUME_FILE_SIZE, resume_file_size);
-
-        transfer_retries = ReadInt(CONFIG_GLOBAL, CONFIG_TRANSFER_RETRIES, DEFAULT_TRANSFER_RETRIES);
-        if (transfer_retries < 0)
-            transfer_retries = DEFAULT_TRANSFER_RETRIES;
-        else if (transfer_retries > 20)
-            transfer_retries = 20;
-        WriteInt(CONFIG_GLOBAL, CONFIG_TRANSFER_RETRIES, transfer_retries);
-
         show_hidden_files = ReadBool(CONFIG_GLOBAL, CONFIG_SHOW_HIDDEN_FILES, false);
         WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_HIDDEN_FILES, show_hidden_files);
 
@@ -280,6 +266,25 @@ namespace CONFIG
             sprintf(setting.default_directory, "%s", ReadString(sites[i].c_str(), CONFIG_REMOTE_DEFAULT_DIRECTORY, "/"));
             WriteString(sites[i].c_str(), CONFIG_REMOTE_DEFAULT_DIRECTORY, setting.default_directory);
 
+            setting.resume_file_size = ReadInt(sites[i].c_str(), CONFIG_RESUME_FILE_SIZE, DEFAULT_RESUME_FILE_SIZE);
+            if (setting.resume_file_size < 0)
+                setting.resume_file_size = DEFAULT_RESUME_FILE_SIZE;
+            WriteInt(sites[i].c_str(), CONFIG_RESUME_FILE_SIZE, setting.resume_file_size);
+
+            setting.transfer_retries = ReadInt(sites[i].c_str(), CONFIG_TRANSFER_RETRIES, DEFAULT_TRANSFER_RETRIES);
+            if (setting.transfer_retries < 0)
+                setting.transfer_retries = DEFAULT_TRANSFER_RETRIES;
+            else if (setting.transfer_retries > 20)
+                setting.transfer_retries = 20;
+            WriteInt(sites[i].c_str(), CONFIG_TRANSFER_RETRIES, setting.transfer_retries);
+
+            setting.parallel_download_threads = ReadInt(sites[i].c_str(), CONFIG_PARALLEL_DOWNLOAD_THREADS, DEFAULT_PARALLEL_DOWNLOAD_THREADS);
+            if (setting.parallel_download_threads < 1)
+                setting.parallel_download_threads = DEFAULT_PARALLEL_DOWNLOAD_THREADS;
+            else if (setting.parallel_download_threads > MAX_PARALLEL_DOWNLOAD_THREADS)
+                setting.parallel_download_threads = MAX_PARALLEL_DOWNLOAD_THREADS;
+            WriteInt(sites[i].c_str(), CONFIG_PARALLEL_DOWNLOAD_THREADS, setting.parallel_download_threads);
+
             SetClientType(&setting);
             site_settings.insert(std::make_pair(sites[i], setting));
         }
@@ -309,6 +314,9 @@ namespace CONFIG
         WriteString(last_site, CONFIG_REMOTE_HTTP_SERVER_TYPE, remote_settings->http_server_type);
         WriteString(last_site, CONFIG_REMOTE_DEFAULT_DIRECTORY, remote_settings->default_directory);
         WriteBool(last_site, CONFIG_ENABLE_BACKGROUND_DOWNLOAD, remote_settings->enable_bd);
+        WriteInt(last_site, CONFIG_RESUME_FILE_SIZE, remote_settings->resume_file_size);
+        WriteInt(last_site, CONFIG_TRANSFER_RETRIES, remote_settings->transfer_retries);
+        WriteInt(last_site, CONFIG_PARALLEL_DOWNLOAD_THREADS, remote_settings->parallel_download_threads);
         WriteString(CONFIG_GLOBAL, CONFIG_LAST_SITE, last_site);
                
         WriteIniFile(CONFIG_INI_FILE);
@@ -322,8 +330,12 @@ namespace CONFIG
         WriteString(CONFIG_GLOBAL, CONFIG_TMP_FOLDER_PATH, temp_folder);
         WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_HIDDEN_FILES, show_hidden_files);
         WriteString(CONFIG_GLOBAL, CONFIG_LANGUAGE, language);
-        WriteInt(CONFIG_GLOBAL, CONFIG_RESUME_FILE_SIZE, resume_file_size);
-        WriteInt(CONFIG_GLOBAL, CONFIG_TRANSFER_RETRIES, transfer_retries);
+        // Resume size, retries and parallel download threads are per server,
+        // so persist them for the current site as well (the settings popup
+        // edits them).
+        WriteInt(last_site, CONFIG_RESUME_FILE_SIZE, remote_settings->resume_file_size);
+        WriteInt(last_site, CONFIG_TRANSFER_RETRIES, remote_settings->transfer_retries);
+        WriteInt(last_site, CONFIG_PARALLEL_DOWNLOAD_THREADS, remote_settings->parallel_download_threads);
         if (selected_ps3account != nullptr)
             WriteString(CONFIG_GLOBAL, CONFIG_PS3_ACCOUNT, selected_ps3account->account_id);
         //WriteString(CONFIG_HTTP_SERVER, CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH, compressed_file_path);

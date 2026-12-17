@@ -96,7 +96,7 @@ public:
 	bool Ping();
 	bool FileExists(const std::string &path);
 	bool IsConnected();
-	char *LastResponse();
+	const char *LastResponse();
 	long GetIdleTime();
 	int Quit();
 	std::string GetPath(std::string path1, std::string path2);

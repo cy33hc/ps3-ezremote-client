@@ -93,14 +93,20 @@ namespace FS
 
     FILE *Create(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "w");
+        FILE *fd = fopen(path.c_str(), "wb");
 
         return fd;
     }
 
     FILE *OpenRW(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "w+");
+        FILE *fd = fopen(path.c_str(), "w+b");
+        return fd;
+    }
+
+    FILE *OpenUpdate(const std::string &path)
+    {
+        FILE *fd = fopen(path.c_str(), "r+b");
         return fd;
     }
 
@@ -112,13 +118,15 @@ namespace FS
 
     FILE *Append(const std::string &path)
     {
-        FILE *fd = fopen(path.c_str(), "a");
+        FILE *fd = fopen(path.c_str(), "ab");
         return fd;
     }
 
     int64_t Seek(FILE *f, uint64_t offset)
     {
-        auto const pos = fseek(f, offset, SEEK_SET);
+        // fseek takes a 32-bit long on this platform, which would truncate
+        // offsets past 2 GB; fseeko takes the 64-bit off_t.
+        auto const pos = fseeko(f, (off_t)offset, SEEK_SET);
         return pos;
     }
 
@@ -221,7 +229,7 @@ namespace FS
 
     bool Save(const std::string &path, const void *data, uint32_t size)
     {
-        FILE *fd = fopen(path.c_str(), "w+");
+        FILE *fd = fopen(path.c_str(), "w+b");
         if (fd == nullptr)
             return false;
 

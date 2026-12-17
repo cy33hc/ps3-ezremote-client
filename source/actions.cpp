@@ -74,7 +74,7 @@ namespace Actions
         uint64_t num_chunks;
         char error[256];  // first failure reason, for the status message
         int fd;           // shared part-file descriptor, opened by the caller
-        FILE *state_file; // shared progress sidecar handle, may be nullptr
+        int state_file; // shared progress sidecar fd, -1 when unavailable
     };
 
     struct ParallelPendingChunk
@@ -833,12 +833,11 @@ namespace Actions
                 break;
             }
 
-            if (job->state_file != nullptr)
+            if (job->state_file >= 0)
             {
                 uint64_t completed = index + 1;
                 FS::Seek(job->state_file, 0);
-                fwrite(&completed, sizeof(completed), 1, job->state_file);
-                fflush(job->state_file);
+                FS::Write(job->state_file, &completed, sizeof(completed));
             }
 
             ParallelReturnBuffer(node->data);
@@ -907,11 +906,11 @@ namespace Actions
         bool resume = false;
         if (FS::GetSize(state) == (int64_t)sizeof(uint64_t))
         {
-            FILE *f = FS::OpenRead(state);
-            if (f != nullptr)
+            int f = FS::OpenRead(state);
+            if (f >= 0)
             {
                 uint64_t state_completed = 0;
-                bool state_ok = fread(&state_completed, sizeof(state_completed), 1, f) == 1 &&
+                bool state_ok = FS::Read(f, &state_completed, sizeof(state_completed)) == (int)sizeof(state_completed) &&
                                 state_completed <= num_chunks;
                 FS::Close(f);
 
@@ -969,12 +968,11 @@ namespace Actions
             }
 
             // Write the zeroed state file.
-            FILE *f = FS::Create(state);
-            if (f != nullptr)
+            int f = FS::Create(state);
+            if (f >= 0)
             {
                 uint64_t zero = 0;
-                fwrite(&zero, sizeof(zero), 1, f);
-                fflush(f);
+                FS::Write(f, &zero, sizeof(zero));
                 FS::Close(f);
             }
         }
@@ -985,7 +983,7 @@ namespace Actions
             return 0;
         }
 
-        FILE *state_file = FS::OpenUpdate(state);
+        int state_file = FS::OpenUpdate(state);
 
         uint64_t already = MIN(start_chunk * chunk_size, total_size);
 
@@ -1043,7 +1041,7 @@ namespace Actions
             // stays for that path to resume from, while the state file only
             // describes the parallel layout and is dropped.
             close(part_fd);
-            if (state_file != nullptr)
+            if (state_file >= 0)
                 FS::Close(state_file);
             FS::Rm(state);
             pthread_attr_destroy(&thread_attr);
@@ -1079,7 +1077,7 @@ namespace Actions
             sysUsleep(1000);
 
         close(part_fd);
-        if (state_file != nullptr)
+        if (state_file >= 0)
             FS::Close(state_file);
 
         // Release the chunk buffers that were kept for reuse by this job.
@@ -2047,8 +2045,8 @@ namespace Actions
         }
         tmp_client.Quit();
 
-        FILE *in = FS::OpenRead(filename);
-        if (in == NULL)
+        int in = FS::OpenRead(filename);
+        if (in < 0)
         {
             sprintf(status_message, "%s - Error opening temp pkg file - %s", lang_strings[STR_FAILED], filename);
             activity_inprogess = false;
@@ -2742,8 +2740,9 @@ namespace Actions
             temp_file = new_file + "." + Util::ToString(i);
             i++;
         }
-        FILE* f = FS::Create(temp_file);
-        FS::Close(f);
+        int f = FS::Create(temp_file);
+        if (f >= 0)
+            FS::Close(f);
         RefreshLocalFiles(false);
         sprintf(local_file_to_select, "%s", temp_file.c_str());
     }
@@ -2764,8 +2763,9 @@ namespace Actions
         u64 sec, usec;
         sysGetCurrentTime(&sec, &usec);
         std::string local_tmp = std::string(DATA_PATH) + "/" + Util::ToString(sec);
-        FILE *f = FS::Create(local_tmp);
-        FS::Close(f);
+        int f = FS::Create(local_tmp);
+        if (f >= 0)
+            FS::Close(f);
         RemotePool::CurrentClient()->Put(local_tmp, temp_file);
         FS::Rm(local_tmp);
         RefreshRemoteFiles(false);

@@ -137,7 +137,7 @@ clean:
 	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).fake.self $(OUTPUT).self EBOOT.BIN $(OUTPUT).pkg $(OUTPUT).gnpdrm.pkg
 
 #---------------------------------------------------------------------------------
-run:
+run: $(BUILD)
 	ps3load $(OUTPUT).self
 
 #---------------------------------------------------------------------------------

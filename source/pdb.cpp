@@ -12,7 +12,7 @@ static uint32_t install_task_id = 80000002;
 
 namespace PDB
 {
-	void write_pdb_string(FILE *fp, const char *header, const char *pdbstr)
+	void write_pdb_string(int fp, const char *header, const char *pdbstr)
 	{
 		unsigned int pdbstr_len = strlen(pdbstr) + 1;
 
@@ -22,7 +22,7 @@ namespace PDB
 		FS::Write(fp, pdbstr, pdbstr_len);
 	}
 
-	void write_pdb_int64(FILE *fp, const char *header, const uint64_t *pdb_u64)
+	void write_pdb_int64(int fp, const char *header, const uint64_t *pdb_u64)
 	{
 		FS::Write(fp, header, 4);
 		FS::Write(fp, "\x00\x00\x00\x08\x00\x00\x00\x08", 8);
@@ -88,8 +88,8 @@ namespace PDB
 		snprintf(szIconFile, sizeof(szIconFile)-1, "%s/ICON_FILE", pkg_task_folder.c_str());
 
 		snprintf(temp_str, sizeof(temp_str)-1, "%s/d0.pdb", pkg_task_folder.c_str());
-		FILE *fpPDB = FS::Create(temp_str);
-		if (!fpPDB)
+		int fpPDB = FS::Create(temp_str);
+		if (fpPDB < 0)
 		{
 			return 0;
 		}
@@ -121,15 +121,15 @@ namespace PDB
 		write_pdb_string(fpPDB, PDB_HDR_CONTENT, header->content_id);
 
 		FS::Write(fpPDB, pkg_d0end_data, pkg_d0end_data_size);
-		fclose(fpPDB);
+		FS::Close(fpPDB);
 
 		return 1;
 	}
 
 	int CreateInstallPDBFiles(const std::string &pkg_task_folder, PKGHeader *header)
 	{
-		FILE *fp1;
-		FILE *fp2;
+		int fp1;
+		int fp2;
 		char temp_buffer[256];
 
 		uint64_t pkg_size = Util::BE64((uint8_t*)&header->pkg_size);
@@ -140,8 +140,12 @@ namespace PDB
 		snprintf(temp_buffer, sizeof(temp_buffer), "%s/d1.pdb", pkg_task_folder.c_str());
 		fp2 = FS::Create(temp_buffer);
 
-		if (!fp1 || !fp2)
+		if (fp1 < 0 || fp2 < 0)
 		{
+			if (fp1 >= 0)
+				FS::Close(fp1);
+			if (fp2 >= 0)
+				FS::Close(fp2);
 			return 0;
 		}
 
@@ -177,8 +181,8 @@ namespace PDB
 		FS::Write(fp1, pkg_d0end_data, pkg_d0end_data_size);
 		FS::Write(fp2, pkg_d0end_data, pkg_d0end_data_size);
 
-		fclose(fp1);
-		fclose(fp2);
+		FS::Close(fp1);
+		FS::Close(fp2);
 
 		snprintf(temp_buffer, sizeof(temp_buffer), "%s/f0.pdb", pkg_task_folder.c_str());
 		FS::Save(temp_buffer, temp_buffer, 0);

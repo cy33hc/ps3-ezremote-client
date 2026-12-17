@@ -209,9 +209,9 @@ namespace ZipUtil
     /*
      * Extract to a file descriptor
      */
-    int extract2fd(struct archive *a, const std::string &pathname, void *fd)
+    int extract2fd(struct archive *a, const std::string &pathname, int fd)
     {
-        uint32_t write_len;
+        int write_len;
         uint32_t current_progress = 0;
         ssize_t len = 0;
         unsigned char *buffer = (unsigned char *)malloc(ARCHIVE_TRANSFER_SIZE);
@@ -255,7 +255,7 @@ namespace ZipUtil
     void extract_file(struct archive *a, struct archive_entry *e, const std::string &path)
     {
         struct stat sb;
-        void *fd;
+        int fd;
         const char *linkname;
 
         /* look for existing file of same name */
@@ -274,7 +274,7 @@ namespace ZipUtil
         }
 
         bytes_to_download = archive_entry_size(e);
-        if ((fd = FS::Create(path.c_str())) == nullptr)
+        if ((fd = FS::Create(path.c_str())) < 0)
         {
             sprintf(status_message, "error open('%s')", path.c_str());
             return;

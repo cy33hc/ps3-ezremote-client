@@ -238,10 +238,33 @@ int NfsClient::Get(const std::string &outputfile, const std::string &ppath, uint
 		return 0;
 	}
 
-	int out = FS::Create(outputfile);
+	if (offset > 0)
+	{
+		ret = nfs_lseek(nfs, nfsfh, offset, SEEK_SET, NULL);
+		if (ret != 0)
+		{
+			sprintf(response, "%s", nfs_get_error(nfs));
+			nfs_close(nfs, nfsfh);
+			return 0;
+		}
+	}
+
+	int out;
+	if (offset > 0)
+	{
+		// Resume: keep the partial file and append at the requested offset.
+		out = FS::OpenUpdate(outputfile);
+		if (out >= 0)
+			FS::Seek(out, offset);
+	}
+	else
+	{
+		out = FS::Create(outputfile);
+	}
 	if (out < 0)
 	{
 		sprintf(response, "%s", lang_strings[STR_FAILED]);
+		nfs_close(nfs, nfsfh);
 		return 0;
 	}
 
@@ -301,6 +324,13 @@ int NfsClient::GetRange(void *fp, void *buffer, uint64_t size, uint64_t offset)
 		return 0;
 
 	return 1;
+}
+
+bool NfsClient::SupportsRange(const std::string &path)
+{
+	// NFS reads take an explicit offset (see GetRange), so range requests,
+	// resume and parallel downloads are all supported.
+	return true;
 }
 
 int NfsClient::Copy(const std::string &ffrom, const std::string &tto)

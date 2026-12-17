@@ -7,6 +7,9 @@ extern "C" {
 #include <pthread.h>
 }
 
+struct RemoteSettings;
+class RemoteClient;
+
 #define CONFIRM_NONE -1
 #define CONFIRM_WAIT 0
 #define CONFIRM_YES 1
@@ -86,6 +89,9 @@ static pthread_t ftp_keep_alive_thid;
 
 namespace Actions
 {
+
+    // Creates the client that matches a site's URL scheme, without connecting.
+    RemoteClient *CreateRemoteClient(RemoteSettings *settings);
 
     void RefreshLocalFiles(bool apply_filter);
     void RefreshRemoteFiles(bool apply_filter);

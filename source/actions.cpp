@@ -27,9 +27,30 @@
 #include "pkg_header.h"
 #include "actions.h"
 #include "zip_util.h"
+#include "remote_pool.h"
 
 namespace Actions
 {
+    // Worker-thread connection guard. Action helpers read
+    // RemotePool::CurrentClient(), so a disconnect cannot invalidate the
+    // client while a background operation is running.
+    struct ThreadClient
+    {
+        std::shared_ptr<RemoteClient> held;
+
+        ThreadClient()
+        {
+            if (remote_settings != nullptr)
+                held = RemotePool::AcquireShared(*remote_settings);
+            RemotePool::SetThreadClient(held.get());
+        }
+
+        ~ThreadClient()
+        {
+            RemotePool::SetThreadClient(nullptr);
+        }
+    };
+
     static int FtpCallback(int64_t xfered, void *arg)
     {
         bytes_transfered = xfered;
@@ -67,9 +88,9 @@ namespace Actions
 
     void RefreshRemoteFiles(bool apply_filter)
     {
-        if (!remoteclient->Ping())
+        if (!RemotePool::CurrentClient()->Ping())
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return;
         }
@@ -79,7 +100,7 @@ namespace Actions
         remote_files.clear();
         if (strlen(remote_filter) > 0 && apply_filter)
         {
-            std::vector<DirEntry> temp_files = remoteclient->ListDir(remote_directory);
+            std::vector<DirEntry> temp_files = RemotePool::CurrentClient()->ListDir(remote_directory);
             std::string lower_filter = Util::ToLower(remote_filter);
             for (std::vector<DirEntry>::iterator it = temp_files.begin(); it != temp_files.end();)
             {
@@ -94,7 +115,7 @@ namespace Actions
         }
         else
         {
-            remote_files = remoteclient->ListDir(remote_directory);
+            remote_files = RemotePool::CurrentClient()->ListDir(remote_directory);
         }
         DirEntry::Sort(remote_files);
     }
@@ -137,9 +158,9 @@ namespace Actions
         if (!entry.isDir)
             return;
 
-        if (!remoteclient->Ping())
+        if (!RemotePool::CurrentClient()->Ping())
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return;
         }
@@ -187,7 +208,7 @@ namespace Actions
 
     void HandleRefreshRemoteFiles()
     {
-        if (remoteclient != nullptr)
+        if (RemotePool::CurrentClient() != nullptr)
         {
             int prev_count = remote_files.size();
             RefreshRemoteFiles(false);
@@ -217,15 +238,15 @@ namespace Actions
         sprintf(status_message, "%s", "");
         std::string folder = std::string(new_folder);
         folder = Util::Rtrim(Util::Trim(folder, " "), "/");
-        std::string path = remoteclient->GetPath(remote_directory, folder.c_str());
-        if (remoteclient->Mkdir(path.c_str()))
+        std::string path = RemotePool::CurrentClient()->GetPath(remote_directory, folder.c_str());
+        if (RemotePool::CurrentClient()->Mkdir(path.c_str()))
         {
             RefreshRemoteFiles(false);
             sprintf(remote_file_to_select, "%s", folder.c_str());
         }
         else
         {
-            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], remoteclient->LastResponse());
+            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
         }
     }
 
@@ -246,14 +267,14 @@ namespace Actions
         std::string new_name = std::string(new_path);
         new_name = Util::Rtrim(Util::Trim(new_name, " "), "/");
         std::string path = FS::GetPath(remote_directory, new_name);
-        if (remoteclient->Rename(old_path, path.c_str()))
+        if (RemotePool::CurrentClient()->Rename(old_path, path.c_str()))
         {
             RefreshRemoteFiles(false);
             sprintf(remote_file_to_select, "%s", new_name.c_str());
         }
         else
         {
-            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], remoteclient->LastResponse());
+            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
         }
     }
 
@@ -288,7 +309,15 @@ namespace Actions
 
     void *DeleteSelectedRemotesFilesThread(void *argp)
     {
-        if (remoteclient->Ping())
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
+        if (RemotePool::CurrentClient()->Ping())
         {
             std::vector<DirEntry> files;
             if (multi_selected_remote_files.size() > 0)
@@ -299,13 +328,13 @@ namespace Actions
             for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
             {
                 if (it->isDir)
-                    remoteclient->Rmdir(it->path, true);
+                    RemotePool::CurrentClient()->Rmdir(it->path, true);
                 else
                 {
                     sprintf(activity_message, "%s %s", lang_strings[STR_DELETING], it->path.c_str());
-                    if (!remoteclient->Delete(it->path))
+                    if (!RemotePool::CurrentClient()->Delete(it->path))
                     {
-                        sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], remoteclient->LastResponse());
+                        sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
                     }
                 }
             }
@@ -357,7 +386,7 @@ namespace Actions
     // previous attempt was interrupted. The partial file is kept on failure.
     static int DownloadFileResumable(const char *src, const char *dest, uint64_t total_size)
     {
-        RemoteClient *client = remoteclient;
+        RemoteClient *client = RemotePool::CurrentClient();
         std::string dest_path = dest;
         std::string part = PartialPath(dest_path);
         int attempts = transfer_retries + 1;
@@ -418,7 +447,7 @@ namespace Actions
     // remote file is kept on failure.
     static int UploadFileResumable(const char *src, const char *dest, uint64_t total_size)
     {
-        RemoteClient *client = remoteclient;
+        RemoteClient *client = RemotePool::CurrentClient();
         std::string part = PartialPath(dest);
         int attempts = transfer_retries + 1;
         retry_message[0] = '\0';
@@ -548,18 +577,18 @@ namespace Actions
     {
         int ret;
         retry_message[0] = '\0';
-        if (!remoteclient->Ping())
+        if (!RemotePool::CurrentClient()->Ping())
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return 0;
         }
 
-        if (OverwriteType() == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
         {
             PromptOverwrite(dest);
         }
-        else if (OverwriteType() == OVERWRITE_NONE && remoteclient->FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -573,10 +602,10 @@ namespace Actions
             prev_tick = Util::GetTick();
 
             int64_t local_size = FS::GetSize(src);
-            if (local_size > (int64_t)resume_file_size && remoteclient->SupportsResumeUpload(dest))
+            if (local_size > (int64_t)resume_file_size && RemotePool::CurrentClient()->SupportsResumeUpload(dest))
                 return UploadFileResumable(src, dest, (uint64_t)local_size);
 
-            return remoteclient->Put(src, dest);
+            return RemotePool::CurrentClient()->Put(src, dest);
         }
 
         return 1;
@@ -592,7 +621,7 @@ namespace Actions
         {
             int err;
             std::vector<DirEntry> entries = FS::ListDir(src.path, &err);
-            remoteclient->Mkdir(dest);
+            RemotePool::CurrentClient()->Mkdir(dest);
             for (int i = 0; i < entries.size(); i++)
             {
                 if (stop_activity)
@@ -607,7 +636,7 @@ namespace Actions
                     if (entries[i].name == "..")
                         continue;
 
-                    remoteclient->Mkdir(new_path);
+                    RemotePool::CurrentClient()->Mkdir(new_path);
                     ret = Upload(entries[i], new_path);
                     if (ret <= 0)
                     {
@@ -653,6 +682,15 @@ namespace Actions
 
     void *UploadFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            file_transfering = false;
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
         SnapshotOverwrite();
         file_transfering = true;
         std::vector<DirEntry> files;
@@ -700,9 +738,9 @@ namespace Actions
     {
         bytes_transfered = 0;
         prev_tick = Util::GetTick();
-        if (!remoteclient->Size(src, &bytes_to_download))
+        if (!RemotePool::CurrentClient()->Size(src, &bytes_to_download))
         {
-            remoteclient->Quit();
+            RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             return 0;
         }
@@ -724,10 +762,10 @@ namespace Actions
         {
             prev_tick = Util::GetTick();
 
-            if (bytes_to_download > (int64_t)resume_file_size && bytes_to_download > 0 && remoteclient->SupportsRange(src))
+            if (bytes_to_download > (int64_t)resume_file_size && bytes_to_download > 0 && RemotePool::CurrentClient()->SupportsRange(src))
                 return DownloadFileResumable(src, dest, (uint64_t)bytes_to_download);
 
-            return remoteclient->Get(dest, src);
+            return RemotePool::CurrentClient()->Get(dest, src);
         }
 
         return 1;
@@ -742,7 +780,7 @@ namespace Actions
         if (src.isDir)
         {
             int err;
-            std::vector<DirEntry> entries = remoteclient->ListDir(src.path);
+            std::vector<DirEntry> entries = RemotePool::CurrentClient()->ListDir(src.path);
             FS::MkDirs(dest);
             for (int i = 0; i < entries.size(); i++)
             {
@@ -800,6 +838,15 @@ namespace Actions
 
     void *DownloadFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            file_transfering = false;
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
         SnapshotOverwrite();
         file_transfering = true;
         std::vector<DirEntry> files;
@@ -850,11 +897,11 @@ namespace Actions
         sprintf(local_file, "%s/%s.pkg", temp_folder, header->content_id);
 
         sprintf(activity_message, "%s %s to %s", lang_strings[STR_DOWNLOADING], filename.c_str(), local_file);
-        remoteclient->Size(filename, &bytes_to_download);
+        RemotePool::CurrentClient()->Size(filename, &bytes_to_download);
         bytes_transfered = 0;
         prev_tick = Util::GetTick();
         file_transfering = true;
-        int ret = remoteclient->Get(local_file, filename);
+        int ret = RemotePool::CurrentClient()->Get(local_file, filename);
         if (ret == 0)
             return 0;
 
@@ -866,6 +913,15 @@ namespace Actions
 
     void *InstallRemotePkgsThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            file_transfering = false;
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
         int failed = 0;
         int success = 0;
         int skipped = 0;
@@ -925,7 +981,7 @@ namespace Actions
                     PKGHeader header;
                     memset(&header, 0, sizeof(header));
 
-                    if (remoteclient->Head(it->path, (void *)&header, sizeof(header)) == 0)
+                    if (RemotePool::CurrentClient()->Head(it->path, (void *)&header, sizeof(header)) == 0)
                         failed++;
                     else
                     {
@@ -1147,7 +1203,16 @@ namespace Actions
 
     void *ExtractRemoteZipThread(void *argp)
     {
-        
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            file_transfering = false;
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
+
         FS::MkDirs(extract_zip_folder);
         std::vector<DirEntry> files;
         if (multi_selected_remote_files.size() > 0)
@@ -1161,7 +1226,7 @@ namespace Actions
                 break;
             if (!it->isDir)
             {
-                int ret = ZipUtil::Extract(*it, extract_zip_folder, remoteclient);
+                int ret = ZipUtil::Extract(*it, extract_zip_folder, RemotePool::CurrentClient());
                 if (ret == 0)
                 {
                     sprintf(status_message, "%s %s", lang_strings[STR_FAILED_TO_EXTRACT], it->name.c_str());
@@ -1363,63 +1428,66 @@ namespace Actions
         */
     }
 
-    void Connect()
+    RemoteClient *CreateRemoteClient(RemoteSettings *settings)
     {
-        CONFIG::SaveConfig();
+        if (strncmp(settings->server, "webdavs://", 10) == 0 || strncmp(settings->server, "webdav://", 9) == 0)
+            return new WebDAVClient();
 
-        /*
-        if (strncmp(remote_settings->server, GOOGLE_DRIVE_BASE_URL, strlen(GOOGLE_DRIVE_BASE_URL)) == 0)
+        if (strncmp(settings->server, "https://", 8) == 0 || strncmp(settings->server, "http://", 7) == 0)
         {
-            remoteclient = new GDriveClient();
-            remoteclient->Connect("", "", "");
+            if (strcmp(settings->http_server_type, HTTP_SERVER_APACHE) == 0)
+                return new ApacheClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_MS_IIS) == 0)
+                return new IISClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_NGINX) == 0)
+                return new NginxClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_NPX_SERVE) == 0)
+                return new NpxServeClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_RCLONE) == 0)
+                return new RCloneClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_ARCHIVEORG) == 0)
+                return new ArchiveOrgClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_MYRIENT) == 0)
+                return new MyrientClient();
+            if (strcmp(settings->http_server_type, HTTP_SERVER_GITHUB) == 0)
+                return new GithubClient();
+            return nullptr;
         }
-        */
-        if (strncmp(remote_settings->server, "https://", 8) == 0 || strncmp(remote_settings->server, "http://", 7) == 0)
-        {
-            if (strcmp(remote_settings->http_server_type, HTTP_SERVER_APACHE) == 0)
-                remoteclient = new ApacheClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_MS_IIS) == 0)
-                remoteclient = new IISClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_NGINX) == 0)
-                remoteclient = new NginxClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_NPX_SERVE) == 0)
-                remoteclient = new NpxServeClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_RCLONE) == 0)
-                remoteclient = new RCloneClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_ARCHIVEORG) == 0)
-                remoteclient = new ArchiveOrgClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_MYRIENT) == 0)
-                remoteclient = new MyrientClient();
-            else if (strcmp(remote_settings->http_server_type, HTTP_SERVER_GITHUB) == 0)
-                remoteclient = new GithubClient();
-        }
-        else if (strncmp(remote_settings->server, "webdavs://", 10) == 0 || strncmp(remote_settings->server, "webdav://", 9) == 0)
-        {
-            remoteclient = new WebDAVClient();
-        }
-        else if (strncmp(remote_settings->server, "smb://", 6) == 0)
-        {
-            remoteclient = new SmbClient();
-        }
-        else if (strncmp(remote_settings->server, "ftp://", 6) == 0)
+
+        if (strncmp(settings->server, "smb://", 6) == 0)
+            return new SmbClient();
+
+        if (strncmp(settings->server, "nfs://", 6) == 0)
+            return new NfsClient();
+
+        if (strncmp(settings->server, "ftp://", 6) == 0)
         {
             FtpClient *client = new FtpClient();
             client->SetConnmode(FtpClient::pasv);
             client->SetCallbackBytes(1);
             client->SetCallbackXferFunction(FtpCallback);
-            remoteclient = client;
+            return client;
         }
-        else if (strncmp(remote_settings->server, "nfs://", 6) == 0)
+
+        return nullptr;
+    }
+
+    void Connect()
+    {
+        CONFIG::SaveConfig();
+
+        // Drop any idle pooled sessions and the previous browsing client before
+        // opening the new site.
+        RemotePool::Clear();
+        if (remoteclient != nullptr)
         {
-            remoteclient = new NfsClient();
+            remoteclient->Quit();
+            delete remoteclient;
+            remoteclient = nullptr;
         }
-        /*
-        else if (strncmp(remote_settings->server, "sftp://", 7) == 0)
-        {
-            remoteclient = new SFTPClient();
-        }
-        */
-        else
+
+        remoteclient = CreateRemoteClient(remote_settings);
+        if (remoteclient == nullptr)
         {
             sprintf(status_message, "%s", lang_strings[STR_PROTOCOL_NOT_SUPPORTED]);
             selected_action = ACTION_NONE;
@@ -1451,6 +1519,7 @@ namespace Actions
 
     void Disconnect()
     {
+        RemotePool::Clear();
         if (remoteclient != nullptr)
         {
             if (remoteclient->IsConnected())
@@ -1484,9 +1553,9 @@ namespace Actions
     void *KeepAliveThread(void *argp)
     {
         long idle;
-        while (remoteclient != nullptr && remoteclient->clientType() == CLIENT_TYPE_FTP && remoteclient->IsConnected())
+        while (RemotePool::CurrentClient() != nullptr && RemotePool::CurrentClient()->clientType() == CLIENT_TYPE_FTP && RemotePool::CurrentClient()->IsConnected())
         {
-            FtpClient *client = (FtpClient *)remoteclient;
+            FtpClient *client = (FtpClient *)RemotePool::CurrentClient();
             idle = client->GetIdleTime();
             if (idle > 60000000)
             {
@@ -1752,11 +1821,11 @@ namespace Actions
     int CopyOrMoveRemoteFile(const std::string &src, const std::string &dest, bool isCopy)
     {
         int ret;
-        if (OverwriteType() == OVERWRITE_PROMPT && remoteclient->FileExists(dest))
+        if (OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
         {
             PromptOverwrite(dest.c_str());
         }
-        else if (OverwriteType() == OVERWRITE_NONE && remoteclient->FileExists(dest))
+        else if (OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -1769,15 +1838,24 @@ namespace Actions
         {
             prev_tick = Util::GetTick();
             if (isCopy)
-                return remoteclient->Copy(src, dest);
+                return RemotePool::CurrentClient()->Copy(src, dest);
             else
-                return remoteclient->Move(src, dest);
+                return RemotePool::CurrentClient()->Move(src, dest);
         }
         return 1;
     }
 
     void *MoveRemoteFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            file_transfering = false;
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
         SnapshotOverwrite();
         file_transfering = false;
         for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
@@ -1834,8 +1912,8 @@ namespace Actions
         if (src.isDir)
         {
             int err;
-            std::vector<DirEntry> entries = remoteclient->ListDir(src.path);
-            remoteclient->Mkdir(dest);
+            std::vector<DirEntry> entries = RemotePool::CurrentClient()->ListDir(src.path);
+            RemotePool::CurrentClient()->Mkdir(dest);
             for (int i = 0; i < entries.size(); i++)
             {
                 if (stop_activity)
@@ -1850,7 +1928,7 @@ namespace Actions
                     if (entries[i].name == "..")
                         continue;
 
-                    remoteclient->Mkdir(new_path);
+                    RemotePool::CurrentClient()->Mkdir(new_path);
                     ret = CopyRemotePath(entries[i], new_path);
                     if (ret <= 0)
                     {
@@ -1895,6 +1973,15 @@ namespace Actions
 
     void *CopyRemoteFilesThread(void *argp)
     {
+        ThreadClient thread_client;
+        if (thread_client.held == nullptr)
+        {
+            snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
+            file_transfering = false;
+            activity_inprogess = false;
+            Windows::SetModalMode(false);
+            return nullptr;
+        }
         SnapshotOverwrite();
         file_transfering = false;
         for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
@@ -1957,10 +2044,10 @@ namespace Actions
         sprintf(local_file, "%s/%lu.pkg", temp_folder, tick.mytick);
 
         sprintf(activity_message, "%s %s to %s", lang_strings[STR_DOWNLOADING], filename.c_str(), local_file);
-        remoteclient->Size(filename, &bytes_to_download);
+        RemotePool::CurrentClient()->Size(filename, &bytes_to_download);
         bytes_transfered = 0;
         file_transfering = true;
-        int ret = remoteclient->Get(local_file, filename);
+        int ret = RemotePool::CurrentClient()->Get(local_file, filename);
         if (ret == 0)
             return 0;
 
@@ -1994,7 +2081,7 @@ namespace Actions
         int i = 1;
         while (true)
         {
-            if (!remoteclient->FileExists(temp_file))
+            if (!RemotePool::CurrentClient()->FileExists(temp_file))
                 break;
             temp_file = new_file + "." + Util::ToString(i);
             i++;
@@ -2005,7 +2092,7 @@ namespace Actions
         std::string local_tmp = std::string(DATA_PATH) + "/" + Util::ToString(sec);
         FILE *f = FS::Create(local_tmp);
         FS::Close(f);
-        remoteclient->Put(local_tmp, temp_file);
+        RemotePool::CurrentClient()->Put(local_tmp, temp_file);
         FS::Rm(local_tmp);
         RefreshRemoteFiles(false);
         sprintf(remote_file_to_select, "%s", temp_file.c_str());

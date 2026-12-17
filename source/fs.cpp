@@ -560,15 +560,25 @@ namespace FS
 
         errno = 0;
         int ret = rename(from.c_str(), to.c_str());
-        if (ret != 0 && (errno == EXDEV || errno == EEXIST))
+        if (ret != 0 && errno == EEXIST)
+        {
+            // The PS3 filesystem will not rename over an existing file.
+            // Drop the destination and retry the rename; falling back to Copy
+            // here would copy the whole file and reset the progress bar.
+            Rm(to);
+            errno = 0;
+            ret = rename(from.c_str(), to.c_str());
+        }
+        if (ret != 0 && errno == EXDEV)
         {
             bool res = Copy(from, to);
             if (res)
                 Rm(from);
             else
                 return res;
+            return true;
         }
 
-        return true;
+        return ret == 0;
     }
 }

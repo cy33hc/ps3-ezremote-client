@@ -8,6 +8,7 @@
 #include <math.h>
 #include <sysutil/sysutil.h>
 #include <sys/process.h>
+#include <sys/thread.h>
 #include <net/net.h>
 #if defined(DEBUG)
 #include <dbglogger.h>
@@ -249,6 +250,21 @@ int main()
 	dbglogger_init();
 	dbglogger_log("If you see this you've set up dbglogger correctly.");
 #endif
+
+	// Run the UI thread at normal priority (PS3: 0 = highest, 3071 = lowest).
+	// PTE creates its pthreads at the lowest priority, so raising the main
+	// thread here keeps the download workers from starving the UI. Done at
+	// runtime (and only when the loader's default is lower) so the process
+	// keeps its default stack/heap parameters instead of overriding them
+	// with a SYS_PROCESS_PARAM record.
+	{
+		sys_ppu_thread_t main_thread_id;
+		s32 main_priority = 0;
+		if (sysThreadGetId(&main_thread_id) == 0 &&
+		    sysThreadGetPriority(main_thread_id, &main_priority) == 0 &&
+		    main_priority > 1000)
+			sysThreadSetPriority(main_thread_id, 1000);
+	}
 
 	tiny3d_Init(1024 * 1024);
 	ioPadInit(7);

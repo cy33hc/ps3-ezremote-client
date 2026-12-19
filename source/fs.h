@@ -23,6 +23,10 @@ namespace FS
 
     int64_t GetSize(const std::string &path);
 
+    // Resizes an existing file, growing or shrinking it. Returns 0 on success
+    // and -1 on failure, matching POSIX truncate().
+    int SetSize(const std::string &path, uint64_t size);
+
     bool FileExists(const std::string &path);
     bool FolderExists(const std::string &path);
     int IsFolder(const std::string &path);

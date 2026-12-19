@@ -67,6 +67,11 @@ namespace FS
         return file_stat.st_size;
     }
 
+    int SetSize(const std::string &path, uint64_t size)
+    {
+        return truncate(path.c_str(), (off_t)size) == 0 ? 0 : -1;
+    }
+
     bool FileExists(const std::string &path)
     {
         struct stat file_stat = {0};

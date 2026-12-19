@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include <stdlib.h>
 #include "common.h"
 
 enum RemoteActions
@@ -36,6 +37,10 @@ enum ClientType
     CLINET_TYPE_UNKNOWN
 };
 
+// Streaming range delivery: cb receives each received block and returns the
+// block length to continue, or 0 to abort the transfer.
+typedef int (*RangeStreamCallback)(void *ctx, const void *data, uint64_t len);
+
 // using namespace httplib;
 
 class RemoteClient
@@ -55,6 +60,7 @@ public:
     virtual int Move(const std::string &from, const std::string &to) = 0;
     virtual int Head(const std::string &path, void *buffer, uint64_t len) = 0;
     virtual int GetRange(const std::string &path, void *buffer, uint64_t size, uint64_t offset) = 0;
+    virtual int GetRangeStream(const std::string &path, void *ctx, uint64_t offset, uint64_t size, RangeStreamCallback cb) = 0;
     virtual bool FileExists(const std::string &path) = 0;
     virtual std::vector<DirEntry> ListDir(const std::string &path) = 0;
     virtual std::string GetPath(std::string path1, std::string path2) = 0;

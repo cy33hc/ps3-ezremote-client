@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include <stdlib.h>
 #include "common.h"
 
 enum RemoteActions
@@ -36,6 +37,10 @@ enum ClientType
     CLINET_TYPE_UNKNOWN
 };
 
+// Streaming range delivery: cb receives each received block and returns the
+// block length to continue, or 0 to abort the transfer.
+typedef int (*RangeStreamCallback)(void *ctx, const void *data, uint64_t len);
+
 // using namespace httplib;
 
 class RemoteClient
@@ -55,6 +60,36 @@ public:
     virtual int Move(const std::string &from, const std::string &to) = 0;
     virtual int Head(const std::string &path, void *buffer, uint64_t len) = 0;
     virtual int GetRange(const std::string &path, void *buffer, uint64_t size, uint64_t offset) = 0;
+    // Streams [offset, offset + size) of path, delivering received bytes to
+    // cb as they arrive. HTTP clients override this with a single streaming
+    // request; the default fetches the range in piece-sized blocks via
+    // GetRange and delivers those.
+    virtual int GetRangeStream(const std::string &path, void *ctx, uint64_t offset, uint64_t size, RangeStreamCallback cb)
+    {
+        const uint64_t block = 1024 * 1024;
+        char *buffer = (char *)malloc((size_t)block);
+        if (buffer == nullptr)
+            return 0;
+
+        int ret = 1;
+        for (uint64_t done = 0; done < size; done += block)
+        {
+            uint64_t len = MIN(block, size - done);
+            if (GetRange(path, buffer, len, offset + done) != 1)
+            {
+                ret = 0;
+                break;
+            }
+            if (cb(ctx, buffer, len) != (int)len)
+            {
+                ret = 0;
+                break;
+            }
+        }
+
+        free(buffer);
+        return ret;
+    }
     virtual bool FileExists(const std::string &path) = 0;
     virtual std::vector<DirEntry> ListDir(const std::string &path) = 0;
     virtual std::string GetPath(std::string path1, std::string path2) = 0;

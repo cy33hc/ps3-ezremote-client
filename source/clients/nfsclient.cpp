@@ -326,6 +326,62 @@ int NfsClient::GetRange(void *fp, void *buffer, uint64_t size, uint64_t offset)
 	return 1;
 }
 
+int NfsClient::GetRangeStream(const std::string &ppath, void *ctx, uint64_t offset, uint64_t size, RangeStreamCallback cb)
+{
+	if (size == 0)
+		return 1;
+
+	// One open handle for the whole range: seek to the offset and stream
+	// sequentially through the callback, instead of reopening the file for
+	// every block like the default GetRangeStream fallback would.
+	struct nfsfh *nfsfh = nullptr;
+	int ret = nfs_open(nfs, ppath.c_str(), 0400, &nfsfh);
+	if (ret != 0)
+	{
+		sprintf(response, "%s", nfs_get_error(nfs));
+		return 0;
+	}
+
+	ret = nfs_lseek(nfs, nfsfh, offset, SEEK_SET, NULL);
+	if (ret != 0)
+	{
+		sprintf(response, "%s", nfs_get_error(nfs));
+		nfs_close(nfs, nfsfh);
+		return 0;
+	}
+
+	char *buff = (char *)malloc(BUF_SIZE);
+	if (buff == nullptr)
+	{
+		nfs_close(nfs, nfsfh);
+		return 0;
+	}
+
+	uint64_t remaining = size;
+	int ok = 1;
+	while (remaining > 0)
+	{
+		uint32_t to_read = (uint32_t)MIN(remaining, (uint64_t)BUF_SIZE);
+		int count = nfs_read(nfs, nfsfh, to_read, buff);
+		if (count <= 0)
+		{
+			sprintf(response, "%s", nfs_get_error(nfs));
+			ok = 0; // short read: the range was not fully delivered
+			break;
+		}
+		if (cb(ctx, buff, (uint64_t)count) != (int)count)
+		{
+			ok = 0; // the consumer aborted the transfer
+			break;
+		}
+		remaining -= (uint64_t)count;
+	}
+
+	free(buff);
+	nfs_close(nfs, nfsfh);
+	return ok;
+}
+
 bool NfsClient::SupportsRange(const std::string &path)
 {
 	// NFS reads take an explicit offset (see GetRange), so range requests,

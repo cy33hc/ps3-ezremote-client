@@ -78,6 +78,10 @@ int ArchiveOrgClient::Connect(const std::string &url, const std::string &usernam
     client->SetStallTimeout(45);
     client->SetBufferSize(128*1024);
     client->SetSocketOptFnCallback(SocketOptCallback);
+    client->SetCipherList("TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256:"
+                           "TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256:"
+                           "TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256:"
+                           "TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256");
 
     client->SetCookie("donation-identifier", GenerateRandomId(32));
     client->SetCookie("test-cookie", "1");

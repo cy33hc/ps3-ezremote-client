@@ -68,7 +68,10 @@ int BaseClient::Connect(const std::string &url, const std::string &username, con
     // connection cannot hang a parallel download worker indefinitely.
     client->SetStallTimeout(45);
     client->SetBufferSize(128*1024);
-
+    client->SetCipherList("TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256:"
+                           "TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256:"
+                           "TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256:"
+                           "TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256");
 
     if (Ping())
         this->connected = true;

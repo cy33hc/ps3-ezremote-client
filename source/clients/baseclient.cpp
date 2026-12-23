@@ -67,6 +67,8 @@ int BaseClient::Connect(const std::string &url, const std::string &username, con
     // server disappears without closing the connection, so a stalled pooled
     // connection cannot hang a parallel download worker indefinitely.
     client->SetStallTimeout(45);
+    client->SetBufferSize(128*1024);
+
 
     if (Ping())
         this->connected = true;

@@ -17,7 +17,7 @@
 #include "util.h"
 #include "windows.h"
 
-#define FTP_CLIENT_BUFSIZ 1048576
+#define FTP_CLIENT_BUFSIZ (512 * 1024)
 #define ACCEPT_TIMEOUT 30
 
 /* io types */

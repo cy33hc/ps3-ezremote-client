@@ -119,8 +119,6 @@ namespace Actions
     void InstallRemotePkgs();
     void *InstallLocalPkgsThread(void *argp);
     void InstallLocalPkgs();
-    void *InstallUrlPkgThread(void *argp);
-    void InstallUrlPkg();
     void *KeepAliveThread(void *argp);
     void *ExtractZipThread(void *argp);
     void ExtractLocalZips();
@@ -139,7 +137,6 @@ namespace Actions
     // int DownloadAndInstallPkg(const std::string &filename, pkg_header *header);
     void CreateLocalFile(char *filename);
     void CreateRemoteFile(char *filename);
-    void *ExtractArchivePkg(void *argp);
 }
 
 #ifdef __cplusplus

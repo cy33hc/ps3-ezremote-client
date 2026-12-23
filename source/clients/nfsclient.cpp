@@ -19,7 +19,7 @@
 #include "windows.h"
 #include "util.h"
 
-#define BUF_SIZE 1048576
+#define BUF_SIZE (512 * 1024)
 
 NfsClient::NfsClient()
 {

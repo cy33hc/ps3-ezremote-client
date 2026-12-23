@@ -52,8 +52,8 @@ private:
 	struct smb2_context *smb2;
 	char response[1024];
 	bool connected = false;
-	uint32_t max_read_size = 1048576;
-	uint32_t max_write_size = 1048576;
+ 	uint32_t max_read_size = 512 * 1024;
+ 	uint32_t max_write_size = 512 * 1024;
 };
 
 #endif

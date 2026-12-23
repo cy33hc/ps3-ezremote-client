@@ -285,5 +285,7 @@ int main()
 	
 #if defined(DEBUG)
 	sysProcessExitSpawn2("/dev_hdd0/game/PSL145310/RELOAD.SELF", NULL, NULL, NULL, 0, 1001, SYS_PROCESS_SPAWN_STACK_SIZE_1M);
+#else
+	sysProcessExit(0);
 #endif
 }

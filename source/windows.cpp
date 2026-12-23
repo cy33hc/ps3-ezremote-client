@@ -2206,14 +2206,6 @@ namespace Windows
             Actions::InstallLocalPkgs();
             selected_action = ACTION_NONE;
             break;
-        case ACTION_INSTALL_URL_PKG:
-            activity_inprogess = true;
-            sprintf(status_message, "%s", "");
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
-            Actions::InstallUrlPkg();
-            selected_action = ACTION_NONE;
-            break;
         case ACTION_LOCAL_CUT:
         case ACTION_LOCAL_COPY:
             paste_action = selected_action;
@@ -2464,11 +2456,6 @@ namespace Windows
     void AfterRemoteFileChangesCallback(int ime_result)
     {
         selected_action = ACTION_REFRESH_REMOTE_FILES;
-    }
-
-    void AfterPackageUrlCallback(int ime_result)
-    {
-        selected_action = ACTION_INSTALL_URL_PKG;
     }
 
     void AfterFolderNameCallback(int ime_result)

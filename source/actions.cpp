@@ -38,7 +38,7 @@ extern "C" {
 #include "zip_util.h"
 #include "remote_pool.h"
 
-#define PARALLEL_DOWNLOAD_CHUNK_SIZE (4 * 1024 * 1024)
+#define PARALLEL_DOWNLOAD_CHUNK_SIZE (2 * 1024 * 1024)
 // Pieces in flight (queued, waiting to be written to disk) are capped at this
 // many chunks. Each worker additionally holds one staging buffer, so download
 // memory stays bounded no matter how large the file is.
@@ -2041,42 +2041,6 @@ namespace Actions
         }
     }
 
-    void *ExtractArchivePkg(void *argp)
-    {
-        /*
-        ssize_t len;
-        char *buffer = (char*) malloc(ARCHIVE_TRANSFER_SIZE);
-
-        ArchivePkgInstallData *install_data = (ArchivePkgInstallData*) argp;
-        SplitFile *sp = install_data->split_file;
-
-        sp->Open();
-        while (!install_data->stop_write_thread)
-        {
-            len = archive_read_data(install_data->archive_entry->archive, buffer, ARCHIVE_TRANSFER_SIZE);
-
-            if (len == 0)
-                break;
-
-            if (len < 0)
-            {
-                sprintf(status_message, "error archive_read_data('%s')", install_data->archive_entry->filename.c_str());
-                break;
-            }
-
-            if (sp->Write(buffer, len) != len)
-            {
-                sprintf(status_message, "error write('%s')", install_data->archive_entry->filename.c_str());
-                break;;
-            }
-        }
-
-        sp->Close();
-        free(buffer);
-        */
-        return NULL;
-    }
-
     void *InstallLocalPkgsThread(void *argp)
     {
         int failed = 0;
@@ -2306,128 +2270,6 @@ namespace Actions
             multi_selected_local_files.clear();
             Windows::SetModalMode(false);
         }
-    }
-
-    void *InstallUrlPkgThread(void *argp)
-    {
-        /*
-        bytes_transfered = 0;
-        sprintf(status_message, "%s", "");
-        pkg_header header;
-        char filename[2000];
-        OrbisDateTime now;
-        OrbisTick tick;
-        sceRtcGetCurrentClockLocalTime(&now);
-        sceRtcGetTick(&now, &tick);
-        sprintf(filename, "%s/%lu.pkg", DATA_PATH, tick.mytick);
-
-        std::string full_url = std::string(install_pkg_url.url);
-        FileHost *filehost = FileHost::getFileHost(full_url);
-        if (!filehost->IsValidUrl())
-        {
-            sprintf(status_message, "%s", lang_strings[STR_FAIL_TO_OBTAIN_GG_DL_MSG]);
-            activity_inprogess = false;
-            Windows::SetModalMode(false);
-            return NULL;
-        }
-        full_url = filehost->GetDownloadUrl();
-        delete(filehost);
-
-        if (full_url.empty())
-        {
-            sprintf(status_message, "%s", lang_strings[STR_FAIL_TO_OBTAIN_GG_DL_MSG]);
-            activity_inprogess = false;
-            Windows::SetModalMode(false);
-            return NULL;
-        }
-        size_t scheme_pos = full_url.find_first_of("://");
-        size_t path_pos = full_url.find_first_of("/", scheme_pos + 3);
-        std::string host = full_url.substr(0, path_pos);
-        std::string path = full_url.substr(path_pos);
-
-        WebDAVClient tmp_client;
-        tmp_client.Connect(host.c_str(), install_pkg_url.username, install_pkg_url.password);
-
-        sprintf(activity_message, "%s URL to %s", lang_strings[STR_DOWNLOADING], filename);
-        int s = sizeof(pkg_header);
-        memset(&header, 0, s);
-
-        int ret = tmp_client.Size(path, &bytes_to_download);
-        if (!ret)
-        {
-            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], lang_strings[STR_CANNOT_READ_PKG_HDR_MSG]);
-            tmp_client.Quit();
-            activity_inprogess = false;
-            Windows::SetModalMode(false);
-            return NULL;
-        }
-
-        file_transfering = 1;
-        int is_performed = tmp_client.Get(path, filename);
-
-        if (is_performed == 0)
-        {
-            sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], tmp_client.LastResponse());
-            tmp_client.Quit();
-            activity_inprogess = false;
-            Windows::SetModalMode(false);
-            return NULL;
-        }
-        tmp_client.Quit();
-
-        int in = FS::OpenRead(filename);
-        if (in < 0)
-        {
-            sprintf(status_message, "%s - Error opening temp pkg file - %s", lang_strings[STR_FAILED], filename);
-            activity_inprogess = false;
-            Windows::SetModalMode(false);
-            return NULL;
-        }
-
-        FS::Read(in, (void *)&header, s);
-        FS::Close(in);
-        if (BE32(header.pkg_magic) == PKG_MAGIC)
-        {
-            int ret;
-            if ((ret = INSTALLER::InstallLocalPkg(filename, &header, true)) != 1)
-            {
-                if (ret == -1)
-                {
-                    sprintf(activity_message, "%s", lang_strings[STR_INSTALL_FROM_DATA_MSG]);
-                    sceKernelUsleep(3000000);
-                }
-                else if (ret == -2)
-                {
-                    sprintf(activity_message, "%s", lang_strings[STR_ALREADY_INSTALLED_MSG]);
-                    sceKernelUsleep(3000000);
-                }
-                else if (ret == -3)
-                {
-                    sprintf(activity_message, "%s", lang_strings[STR_FAIL_INSTALL_TMP_PKG_MSG]);
-                    sceKernelUsleep(5000000);
-                }
-                if (ret != -3 && auto_delete_tmp_pkg)
-                    FS::Rm(filename);
-            }
-        }
-
-        activity_inprogess = false;
-        Windows::SetModalMode(false);
-        */
-        return NULL;
-    }
-
-    void InstallUrlPkg()
-    {
-        /*
-        sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, InstallUrlPkgThread, NULL);
-        if (res != 0)
-        {
-            activity_inprogess = false;
-            Windows::SetModalMode(false);
-        }
-        */
     }
 
     RemoteClient *CreateRemoteClient(RemoteSettings *settings)

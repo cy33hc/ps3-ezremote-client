@@ -76,6 +76,8 @@ int ArchiveOrgClient::Connect(const std::string &url, const std::string &usernam
     client->InitSession(true, CHTTPClient::SettingsFlag::NO_FLAGS);
     client->SetCertificateFile(CACERT_FILE);
     client->SetStallTimeout(45);
+    client->SetBufferSize(128*1024);
+    client->SetSocketOptFnCallback(SocketOptCallback);
 
     client->SetCookie("donation-identifier", GenerateRandomId(32));
     client->SetCookie("test-cookie", "1");

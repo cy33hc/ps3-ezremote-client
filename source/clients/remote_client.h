@@ -66,7 +66,7 @@ public:
     // GetRange and delivers those.
     virtual int GetRangeStream(const std::string &path, void *ctx, uint64_t offset, uint64_t size, RangeStreamCallback cb)
     {
-        const uint64_t block = 1024 * 1024;
+        const uint64_t block = 512 * 1024;
         char *buffer = (char *)malloc((size_t)block);
         if (buffer == nullptr)
             return 0;

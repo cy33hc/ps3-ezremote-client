@@ -39,11 +39,19 @@ extern "C" {
 #include "remote_pool.h"
 
 #define PARALLEL_DOWNLOAD_CHUNK_SIZE (4 * 1024 * 1024)
-// Sliding window for the ordered-write queue: at most this many chunks may be
-// in flight (downloading or queued) at once. Workers run ahead of the writer
-// by up to this many chunks, which bounds memory at cap * chunk size while
-// still overlapping downloads with disk writes.
+// Pieces in flight (queued, waiting to be written to disk) are capped at this
+// many chunks. Each worker additionally holds one staging buffer, so download
+// memory stays bounded no matter how large the file is.
 #define PARALLEL_DOWNLOAD_QUEUE_CHUNKS (2 * MAX_PARALLEL_DOWNLOAD_THREADS)
+
+// Resume sidecar format. The version, partition count and file size must all
+// match the current configuration, otherwise the sidecar - and the part file -
+// is discarded and the download starts over. Its presence also marks the part
+// file as a parallel-download leftover: a parallel run always writes one, so a
+// part file without a sidecar is a contiguous prefix from a single-stream run
+// and can seed a parallel run with a different thread count.
+#define PARALLEL_STATE_MAGIC 0x455A5044u // "EZPD"
+#define PARALLEL_STATE_VERSION 1u
 
 namespace Actions
 {
@@ -70,37 +78,86 @@ namespace Actions
     struct ParallelJob
     {
         const char *src;
+        std::string part_path; // target of the staggered pre-allocation
         uint64_t total_size;
-        uint64_t num_chunks;
+        uint64_t num_parts;
+        uint64_t part_size;    // partition width; the last one may be smaller
+        uint64_t total_landed; // bytes written to the part file so far
+        uint64_t landed[MAX_PARALLEL_DOWNLOAD_THREADS]; // bytes landed per partition
         char error[256];  // first failure reason, for the status message
         int fd;           // shared part-file descriptor, opened by the caller
-        int state_file; // shared progress sidecar fd, -1 when unavailable
+        int state_file;   // shared progress sidecar descriptor, -1 when unavailable
+    };
+
+    // One worker per partition. resume_at is the first byte still missing in
+    // the partition (start + the landed prefix from the state sidecar).
+    struct ParallelPartArg
+    {
+        ParallelJob *job;
+        int index;
+        uint64_t start;
+        uint64_t end;
+        uint64_t resume_at;
     };
 
     struct ParallelPendingChunk
     {
-        uint64_t index;
+        uint64_t part;   // partition the piece belongs to
+        uint64_t offset; // absolute file offset of the piece
         uint64_t size;
-        char *data; // malloc'd chunk buffer
+        char *data; // buffer owned by the queue
         ParallelPendingChunk *next;
+    };
+
+    // Resume sidecar: the landed prefix of every partition.
+    struct ParallelState
+    {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t num_parts;
+        uint32_t reserved;
+        uint64_t total_size; // the file this sidecar describes
+        uint64_t landed[MAX_PARALLEL_DOWNLOAD_THREADS];
+    };
+
+    // Per-worker streaming context handed to the range callback.
+    struct ParallelStreamCtx
+    {
+        ParallelJob *job;
+        int part;
+        uint64_t start;        // file offset the current attempt streams from
+        uint64_t published;    // bytes of this attempt already queued for writing
+        char *staging;         // PARALLEL_DOWNLOAD_CHUNK_SIZE buffer
+        uint64_t staging_fill;
+        bool aborted;          // the consumer asked to stop (cancel or abort)
     };
 
     static pthread_mutex_t parallel_mutex = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t parallel_progress = 0;
     static pthread_mutex_t parallel_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
     static ParallelPendingChunk *parallel_queue_head;
+    static ParallelPendingChunk *parallel_queue_tail;
     static uint64_t parallel_queue_count;
     static uint64_t parallel_queue_cap;
-    static std::atomic<uint64_t> parallel_next_chunk{0};
-    static std::atomic<uint64_t> parallel_next_write{0};
     static std::atomic<bool> parallel_abort{false};
+
+    // Staggered pre-allocation coordinator. The part file is only ever grown
+    // (zero-filled up to a partition's start offset), never shrunk, and the
+    // writer keeps allocated in step with its writes under the same lock, so
+    // a late extension can never cut off bytes another thread already wrote.
+    static pthread_mutex_t parallel_alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t parallel_allocated;
+
+    // How the coordinator extends the part file, decided on the first
+    // extension: 0 = not probed yet, 1 = ftruncate() on the open descriptor,
+    // 3 = zero-fill fallback only.
+    static int parallel_extend_mode = 0;
 
     static char parallel_error[256];
 
-    // Workers that started and can still make progress. A worker that cannot
-    // get a pooled connection decrements this on its way out; the job aborts
-    // only when the count reaches zero (nobody left to download).
-    static std::atomic<int> parallel_workers_alive{0};
+    // Workers that have not finished yet. The writer exits when the queue is
+    // empty and no worker is left to feed it, even if the file is incomplete.
+    static std::atomic<int> parallel_workers_remaining{0};
 
     // Parallel worker/writer threads that have not finished yet. The download
     // thread polls this instead of pthread_join: PTE's pthread_join calls
@@ -108,10 +165,10 @@ namespace Actions
     // wait, which burns CPU for the entire download when the workers run.
     static std::atomic<int> parallel_threads_running{0};
 
-    // Chunk buffers are reused instead of malloc/free'd per chunk. Newlib's
-    // free can trim the heap, so a chunk buffer churned per chunk makes every
-    // chunk call the kernel memory mapper (sbrk) while the allocator lock is
-    // held, which stalls the UI thread's per-frame allocations.
+    // Piece buffers are reused instead of malloc/free'd per piece. Newlib's
+    // free can trim the heap, so a buffer churned per piece makes every piece
+    // call the kernel memory mapper (sbrk) while the allocator lock is held,
+    // which stalls the UI thread's per-frame allocations.
     static char *parallel_buffer_pool[PARALLEL_DOWNLOAD_QUEUE_CHUNKS + MAX_PARALLEL_DOWNLOAD_THREADS];
     static int parallel_buffer_pool_count = 0;
 
@@ -453,7 +510,18 @@ namespace Actions
         RemoteClient *client = RemotePool::CurrentClient();
         std::string dest_path = dest;
         std::string part = PartialPath(dest_path);
+        std::string state_path = part + ".state";
         int attempts = remote_settings->transfer_retries + 1;
+
+        // A part file left behind by a parallel download holds scattered
+        // pieces rather than a contiguous prefix, so its size is not a valid
+        // resume offset here. Drop it together with its sidecar and start
+        // over.
+        if (FS::FileExists(state_path))
+        {
+            FS::Rm(state_path);
+            FS::Rm(part);
+        }
 
         int64_t existing_part = FS::GetSize(part);
         if (existing_part > 0 && (uint64_t)existing_part < total_size)
@@ -601,27 +669,239 @@ namespace Actions
         }
     };
 
-    // Producer: claims chunks out of order, downloads them, and publishes each
-    // finished chunk to the ordered-write queue. Publishing never waits for
-    // the writer - the assignment window guarantees room - so a worker only
-    // ever pauses while the writer is that far behind, and it claims the next
-    // chunk immediately otherwise.
-    static void *ParallelChunkThreadBody(void *argp)
+    // Coordinator: extends the part file so that target is inside it. It only
+    // ever grows the file (never shrinks it) and is serialized with the
+    // writer's piece writes under the same lock, so parallel_allocated always
+    // equals the true file size and a late extension can never cut off bytes
+    // another thread already wrote.
+    //
+    // Preferred extension is ftruncate() on the part file's descriptor. If it
+    // is rejected the file is grown by writing zeros at the end, the same
+    // mechanism the resumable single-stream download relies on. The mode that
+    // worked is remembered, so later extensions skip the failed attempt.
+    static bool ParallelEnsureAllocated(ParallelJob *job, uint64_t target)
     {
-        ParallelJob *job = (ParallelJob *)argp;
+        pthread_mutex_lock(&parallel_alloc_mutex);
+        if (target <= parallel_allocated)
+        {
+            pthread_mutex_unlock(&parallel_alloc_mutex);
+            return true;
+        }
+
+        if (parallel_extend_mode != 3)
+        {
+            bool extended = false;
+            if (parallel_extend_mode == 0 || parallel_extend_mode == 1)
+            {
+                if (ftruncate(job->fd, (off_t)target) == 0)
+                {
+                    parallel_extend_mode = 1;
+                    extended = true;
+                }
+            }
+            if (extended)
+            {
+                parallel_allocated = target;
+                pthread_mutex_unlock(&parallel_alloc_mutex);
+                return true;
+            }
+            if (parallel_extend_mode == 0)
+                parallel_extend_mode = 3; // ftruncate rejected: zero-fill
+        }
+
+        // Zero-fill fallback: seek to the current end and write zeros in
+        // blocks. The explicit zeros also leave no garbage behind in regions
+        // whose pieces have not landed yet.
+        uint8_t zeros[256 * 1024];
+        memset(zeros, 0, sizeof(zeros));
+
+        uint64_t pos = parallel_allocated;
+        bool ok = true;
+        while (pos < target && ok)
+        {
+            uint64_t n = MIN((uint64_t)sizeof(zeros), target - pos);
+            if (FS::Seek(job->fd, pos) < 0)
+                ok = false;
+            else
+            {
+                int wrote = FS::Write(job->fd, zeros, (uint32_t)n);
+                ok = (wrote >= 0 && (uint64_t)wrote == n);
+            }
+            pos += n;
+        }
+
+        if (!ok)
+        {
+            // Resync to the real size before reporting the failure.
+            int64_t on_disk = FS::GetSize(job->part_path);
+            if (on_disk > 0)
+                parallel_allocated = (uint64_t)on_disk;
+            pthread_mutex_unlock(&parallel_alloc_mutex);
+            return false;
+        }
+
+        parallel_allocated = target;
+        pthread_mutex_unlock(&parallel_alloc_mutex);
+        return true;
+    }
+
+    // Publishes one piece to the FIFO write queue, blocking while the queue
+    // is at capacity so download memory stays bounded. Pieces do not have to
+    // be published in order: the writer lands each piece at its absolute
+    // offset. On success this TAKES OWNERSHIP of `data` (the queue frees it
+    // once the writer lands the piece); on failure the caller keeps it.
+    // Returns false when the piece was not queued (job stopping, or OOM);
+    // the caller then stops the transfer.
+    static bool ParallelPublish(ParallelJob *job, uint64_t part, uint64_t offset,
+                                char *data, uint64_t size)
+    {
+        ParallelPendingChunk *node = (ParallelPendingChunk *)malloc(sizeof(ParallelPendingChunk));
+        if (node == nullptr)
+        {
+            ParallelJobError(job, "worker out of memory (queue piece)");
+            ParallelStop();
+            return false;
+        }
+
+        pthread_mutex_lock(&parallel_queue_mutex);
+        // Poll with a short sleep instead of a condition variable: pte's
+        // condvar uses a single wakeup token (baton) scheme that loses
+        // wakeups when several threads wait on the cond.
+        while (parallel_queue_count >= parallel_queue_cap && !parallel_abort && !stop_activity)
+        {
+            pthread_mutex_unlock(&parallel_queue_mutex);
+            sysUsleep(1000);
+            pthread_mutex_lock(&parallel_queue_mutex);
+        }
+
+        if (parallel_abort || stop_activity)
+        {
+            // Job stopping: drop the node; caller still owns `data`.
+            pthread_mutex_unlock(&parallel_queue_mutex);
+            free(node);
+            return false;
+        }
+
+        node->part = part;
+        node->offset = offset;
+        node->size = size;
+        node->data = data; // take ownership of the caller's buffer
+        node->next = nullptr;
+        if (parallel_queue_tail != nullptr)
+            parallel_queue_tail->next = node;
+        else
+            parallel_queue_head = node;
+        parallel_queue_tail = node;
+        parallel_queue_count++;
+        pthread_mutex_unlock(&parallel_queue_mutex);
+        return true;
+    }
+
+    // Range callback: stages received bytes and publishes each finished
+    // PARALLEL_DOWNLOAD_CHUNK_SIZE piece. Blocking here while the queue is
+    // full is the backpressure - the client waits for the write callback,
+    // which throttles the connection instead of buffering in memory.
+    static int ParallelStreamData(void *ctxp, const void *data, uint64_t len)
+    {
+        ParallelStreamCtx *ctx = (ParallelStreamCtx *)ctxp;
+        const char *src = (const char *)data;
+        uint64_t remaining = len;
+
+        if (parallel_abort || stop_activity)
+        {
+            ctx->aborted = true;
+            return 0;
+        }
+
+        // Staging is allocated lazily and re-allocated after every published
+        // piece, because ParallelPublish takes ownership of it. Buffers come
+        // from the reuse pool first: newlib's free can trim the heap, so a
+        // buffer churned per piece makes every piece call the kernel memory
+        // mapper (sbrk) while the allocator lock is held, which stalls the
+        // UI thread's per-frame allocations.
+        if (ctx->staging == nullptr)
+        {
+            ctx->staging = ParallelTakeBuffer();
+            if (ctx->staging == nullptr)
+                ctx->staging = (char *)malloc(PARALLEL_DOWNLOAD_CHUNK_SIZE);
+            if (ctx->staging == nullptr)
+            {
+                ParallelJobError(ctx->job, "worker %d out of memory (staging)", ctx->part);
+                ParallelStop();
+                ctx->aborted = true;
+                return 0;
+            }
+        }
+
+        while (remaining > 0)
+        {
+            uint64_t take = MIN(PARALLEL_DOWNLOAD_CHUNK_SIZE - ctx->staging_fill, remaining);
+            memcpy(ctx->staging + ctx->staging_fill, src, (size_t)take);
+            ctx->staging_fill += take;
+            src += take;
+            remaining -= take;
+
+            if (ctx->staging_fill == PARALLEL_DOWNLOAD_CHUNK_SIZE)
+            {
+                char *full = ctx->staging;
+                ctx->staging = nullptr; // ownership moves on success
+                if (!ParallelPublish(ctx->job, (uint64_t)ctx->part, ctx->start + ctx->published,
+                                     full, PARALLEL_DOWNLOAD_CHUNK_SIZE))
+                {
+                    ctx->staging = full; // not queued: we still own it
+                    ctx->aborted = true;
+                    return 0;
+                }
+                ctx->published += PARALLEL_DOWNLOAD_CHUNK_SIZE;
+                ctx->staging_fill = 0;
+                ctx->staging = ParallelTakeBuffer();
+                if (ctx->staging == nullptr)
+                    ctx->staging = (char *)malloc(PARALLEL_DOWNLOAD_CHUNK_SIZE);
+                if (ctx->staging == nullptr)
+                {
+                    ParallelJobError(ctx->job, "worker %d out of memory (staging)", ctx->part);
+                    ParallelStop();
+                    ctx->aborted = true;
+                    return 0;
+                }
+            }
+        }
+
+        return (int)len;
+    }
+
+    // Worker body: streams one partition through its range request and
+    // publishes the pieces. Runs under ParallelPartThread, which accounts for
+    // the worker slot on the way out.
+    static void ParallelPartRun(ParallelPartArg *arg)
+    {
+        ParallelJob *job = arg->job;
+
+        // Nothing to do for a partition beyond the file size, or one the
+        // state sidecar already fully landed.
+        if (arg->resume_at >= arg->end)
+            return;
+
+        // Staggered pre-allocation: extend the part file up to this
+        // partition's start offset before any connection is opened, so the
+        // range request never idles while the disk zero-fills. The
+        // coordinator only grows the file, so extensions running out of
+        // order are harmless.
+        if (!ParallelEnsureAllocated(job, arg->start))
+        {
+            ParallelJobError(job, "part %d: cannot pre-allocate to %llu: %s",
+                             arg->index, (unsigned long long)arg->start, strerror(errno));
+            ParallelStop();
+            return;
+        }
 
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
-            // A worker that cannot get a connection only costs throughput:
-            // the surviving workers claim every remaining chunk between them.
-            // Abort the job only when no worker is left to make progress.
-            if (parallel_workers_alive.fetch_sub(1) == 1)
-            {
-                ParallelJobError(job, "no connection available for a worker");
-                ParallelStop();
-            }
-            return nullptr;
+            // This partition cannot be downloaded; the job ends incomplete
+            // and the part file stays behind for the next resume.
+            ParallelJobError(job, "no connection available for worker %d", arg->index);
+            return;
         }
 
         RemoteClient *client = RemotePool::CurrentClient();
@@ -630,227 +910,185 @@ namespace Actions
         // pooled client is released back to the pool.
         FtpXferCallbackGuard xfercb_guard(client);
 
-        const uint64_t chunk_size = PARALLEL_DOWNLOAD_CHUNK_SIZE;
+        // Staging is owned by the stream context and allocated lazily inside
+        // ParallelStreamData, because ParallelPublish takes ownership of each
+        // full piece. Nothing to pre-allocate or free here.
+
         const int attempts = remote_settings->transfer_retries + 1;
-        char *buffer = nullptr; // allocated per chunk; handed to the queue when published
+        uint64_t next_offset = arg->resume_at;
+        bool streamed = false;
 
-        while (!stop_activity && !parallel_abort)
+        for (int attempt = 0; attempt < attempts && !streamed; attempt++)
         {
-            if (buffer == nullptr)
-            {
-                buffer = ParallelTakeBuffer();
-                if (buffer == nullptr)
-                    buffer = (char *)malloc(chunk_size);
-                if (buffer == nullptr)
-                {
-                    ParallelJobError(job, "worker out of memory (%lluKiB chunk)",
-                                     (unsigned long long)(chunk_size / 1024));
-                    ParallelStop();
-                    break;
-                }
-            }
-
-            uint64_t index;
-            {
-                pthread_mutex_lock(&parallel_queue_mutex);
-                // Sliding window: never claim more chunks than the writer can
-                // still absorb, so publishing a downloaded chunk never waits.
-                // Poll with a short sleep instead of a condition variable:
-                // pte's condvar uses a single wakeup token (baton) scheme
-                // that loses wakeups when several threads wait on the cond.
-                while (!parallel_abort && !stop_activity &&
-                       parallel_next_chunk.load() - parallel_next_write.load() >= parallel_queue_cap)
-                {
-                    pthread_mutex_unlock(&parallel_queue_mutex);
-                    sysUsleep(1000);
-                    pthread_mutex_lock(&parallel_queue_mutex);
-                }
-
-                if (parallel_abort || stop_activity)
-                {
-                    pthread_mutex_unlock(&parallel_queue_mutex);
-                    break;
-                }
-
-                index = parallel_next_chunk.fetch_add(1);
-                pthread_mutex_unlock(&parallel_queue_mutex);
-            }
-
-            if (index >= job->num_chunks)
+            if (stop_activity || parallel_abort)
                 break;
 
-            uint64_t offset = index * chunk_size;
-            uint64_t to_read = MIN(chunk_size, job->total_size - offset);
+            ParallelStreamCtx ctx;
+            ctx.job = job;
+            ctx.part = arg->index;
+            ctx.start = next_offset;
+            ctx.published = 0;
+            ctx.staging = nullptr;
+            ctx.staging_fill = 0;
+            ctx.aborted = false;
 
-            bool downloaded = false;
-            for (int attempt = 0; attempt < attempts; attempt++)
+            if (client->GetRangeStream(job->src, &ctx, next_offset, arg->end - next_offset,
+                                       ParallelStreamData) == 1)
             {
-                if (stop_activity || parallel_abort)
-                    break;
-
-                if (client->GetRange(job->src, buffer, to_read, offset) == 1)
+                // Publish the tail piece; it is partial only at the file end.
+                if (ctx.staging_fill == 0)
                 {
-                    downloaded = true;
-                    break;
+                    ParallelReturnBuffer(ctx.staging); // drop any empty buffer
+                    ctx.staging = nullptr;
+                    streamed = true;
                 }
-
-                ParallelJobError(job, "chunk %llu at %llu: %s",
-                                 (unsigned long long)index, (unsigned long long)offset, client->LastResponse());
-                if (attempt + 1 < attempts)
+                else
                 {
-                    ParallelSetRetryMessage(attempt + 1, remote_settings->transfer_retries);
-                    sysUsleep(1000000);
+                    char *tail = ctx.staging;
+                    ctx.staging = nullptr;
+                    if (ParallelPublish(job, (uint64_t)arg->index, ctx.start + ctx.published,
+                                        tail, ctx.staging_fill))
+                        streamed = true; // queue owns `tail`
+                    else
+                        ParallelReturnBuffer(tail); // not queued: return it here
                 }
-            }
-
-            if (!downloaded)
-            {
-                ParallelStop(); // in-order writes: a missing chunk cannot be skipped
                 break;
             }
 
-            ParallelProgressAdd(to_read);
-
-            // Publish the chunk to the ordered-write queue. The window
-            // guarantee means there is always room, so this never blocks on
-            // the writer; the worker then claims the next chunk right away.
-            bool published = false;
+            if (ctx.aborted || stop_activity || parallel_abort)
             {
-                pthread_mutex_lock(&parallel_queue_mutex);
-                if (!parallel_abort && !stop_activity)
-                {
-                    ParallelPendingChunk *node = (ParallelPendingChunk *)malloc(sizeof(ParallelPendingChunk));
-                    if (node != nullptr)
-                    {
-                        node->index = index;
-                        node->size = to_read;
-                        node->data = buffer;
-
-                        // Keep the queue sorted by index so the writer can
-                        // always pop the next chunk to land.
-                        ParallelPendingChunk **link = &parallel_queue_head;
-                        while (*link != nullptr && (*link)->index < index)
-                            link = &(*link)->next;
-                        node->next = *link;
-                        *link = node;
-                        parallel_queue_count++;
-
-                        buffer = nullptr; // the queue owns the chunk now
-                        published = true;
-                    }
-                }
-                pthread_mutex_unlock(&parallel_queue_mutex);
+                ParallelReturnBuffer(ctx.staging); // worker still owns the partial buffer
+                break;                             // cancelled or aborted, not a transfer failure
             }
 
-            if (!published)
+            ParallelJobError(job, "part %d at %llu: %s",
+                             arg->index, (unsigned long long)next_offset, client->LastResponse());
+            if (attempt + 1 < attempts)
             {
-                if (parallel_abort || stop_activity)
-                    break; // chunk dropped; the writer frees the queue
-
-                ParallelJobError(job, "worker out of memory (queue node)");
-                ParallelStop();
-                break;
+                ParallelSetRetryMessage(attempt + 1, remote_settings->transfer_retries);
+                sysUsleep(1000000);
             }
+
+            // Resume after the last piece that reached the queue; the writer
+            // still lands those pieces, so the retry only covers the gap.
+            next_offset = ctx.start + ctx.published;
+            ParallelReturnBuffer(ctx.staging); // drop the unpublished partial buffer before retry
         }
+    }
 
-        // Non-null only when the chunk never reached the queue; keep it for
-        // the next job instead of returning it to the allocator.
-        ParallelReturnBuffer(buffer);
+    static void *ParallelPartThread(void *argp)
+    {
+        ParallelPartRun((ParallelPartArg *)argp);
+
+        // Account for this worker before the writer's next poll: once the
+        // queue is empty and no worker is left, the job cannot finish any
+        // further.
+        parallel_workers_remaining.fetch_sub(1);
+
+        ParallelThreadDone();
         return nullptr;
     }
 
-    static void *ParallelChunkThread(void *argp)
-    {
-        void *ret = ParallelChunkThreadBody(argp);
-        ParallelThreadDone();
-        return ret;
-    }
-
-    // Consumer: lands the queued chunks strictly in order. It blocks on the
-    // queue until the next chunk to write has been published, then writes it
-    // without holding the lock, so downloads keep flowing while the disk is
-    // busy and the download threads are never held up by write ordering.
+    // Consumer: lands pieces as they arrive, in any order. Each piece is
+    // written at its absolute offset under the allocation coordinator lock,
+    // which keeps the allocated size in step with the writes so a staggered
+    // pre-allocation can never shrink the file underneath landed data.
     static void *ParallelWriterThreadBody(void *argp)
     {
         ParallelJob *job = (ParallelJob *)argp;
-        const uint64_t chunk_size = PARALLEL_DOWNLOAD_CHUNK_SIZE;
+        ParallelState state;
+        state.magic = PARALLEL_STATE_MAGIC;
+        state.version = PARALLEL_STATE_VERSION;
+        state.num_parts = (uint32_t)job->num_parts;
+        state.reserved = 0;
+        state.total_size = job->total_size;
 
         while (!stop_activity && !parallel_abort)
         {
             ParallelPendingChunk *node = nullptr;
             {
                 pthread_mutex_lock(&parallel_queue_mutex);
+                // Poll with a short sleep instead of a condition variable:
+                // pte's condvar uses a single wakeup token (baton) scheme
+                // that loses wakeups when several threads wait on the cond.
                 while (!parallel_abort && !stop_activity &&
-                       parallel_next_write.load() < job->num_chunks &&
-                       (parallel_queue_head == nullptr ||
-                        parallel_queue_head->index > parallel_next_write.load()))
+                       job->total_landed < job->total_size &&
+                       parallel_queue_head == nullptr &&
+                       parallel_workers_remaining.load() > 0)
                 {
                     pthread_mutex_unlock(&parallel_queue_mutex);
                     sysUsleep(1000);
                     pthread_mutex_lock(&parallel_queue_mutex);
                 }
 
-                if (parallel_abort || stop_activity || parallel_next_write.load() >= job->num_chunks)
+                if (parallel_abort || stop_activity || job->total_landed >= job->total_size)
                 {
                     pthread_mutex_unlock(&parallel_queue_mutex);
                     break;
                 }
+                if (parallel_queue_head == nullptr)
+                {
+                    pthread_mutex_unlock(&parallel_queue_mutex);
+                    break; // no worker left and nothing queued: job stays incomplete
+                }
 
-                // The list is sorted and nothing below next_write is ever
-                // queued, so the head is exactly the chunk being waited for.
+                // Plain FIFO: pieces may land out of order; each write is
+                // self-contained at its own offset.
                 node = parallel_queue_head;
                 parallel_queue_head = node->next;
+                if (parallel_queue_head == nullptr)
+                    parallel_queue_tail = nullptr;
                 parallel_queue_count--;
                 pthread_mutex_unlock(&parallel_queue_mutex);
             }
 
-            uint64_t index = node->index;
-            uint64_t offset = index * chunk_size;
+            uint64_t offset = node->offset;
+            uint64_t size = node->size;
 
-            // Write the chunk with plain write() on the part-file descriptor,
-            // which is what libstdc++'s ofstream does under the hood: it
-            // bypasses newlib's stdio (FILE) buffer layer, which is much
-            // slower on this filesystem. A short write is retried.
-            int wrote = 0;
-            while (wrote < (int)node->size)
+            // Land the piece at its absolute offset. FS::Seek/FS::Write are
+            // raw descriptor operations, which bypass newlib's stdio buffer
+            // layer - much slower on this filesystem.
+            bool wrote = false;
             {
-                ssize_t n = write(job->fd, node->data + wrote, node->size - (uint64_t)wrote);
-                if (n <= 0)
-                {
-                    wrote = -1;
-                    break;
-                }
-                wrote += (int)n;
+                pthread_mutex_lock(&parallel_alloc_mutex);
+                wrote = (FS::Seek(job->fd, offset) >= 0) &&
+                        ((uint64_t)FS::Write(job->fd, node->data, (uint32_t)size) == size);
+                if (wrote && offset + size > parallel_allocated)
+                    parallel_allocated = offset + size;
+                pthread_mutex_unlock(&parallel_alloc_mutex);
             }
 
-            if (wrote != (int)node->size)
+            if (!wrote)
             {
-                ParallelJobError(job, "chunk %llu at %llu: write failed: %s",
-                                 (unsigned long long)index, (unsigned long long)offset, strerror(errno));
+                ParallelJobError(job, "piece at %llu: write failed: %s",
+                                 (unsigned long long)offset, strerror(errno));
                 ParallelReturnBuffer(node->data);
                 free(node);
                 ParallelStop();
                 break;
             }
 
+            // Within a partition pieces arrive in stream order and the queue
+            // is FIFO, so the landed count is always a contiguous prefix.
+            job->landed[node->part] = offset + size - node->part * job->part_size;
+            job->total_landed += size;
+
+            ParallelProgressAdd(size);
+
             if (job->state_file >= 0)
             {
-                uint64_t completed = index + 1;
+                // Rewrite the whole sidecar; a torn write would only cost a
+                // resume, never data.
+                memcpy(state.landed, job->landed, sizeof(state.landed));
                 FS::Seek(job->state_file, 0);
-                FS::Write(job->state_file, &completed, sizeof(completed));
+                FS::Write(job->state_file, &state, sizeof(state));
             }
 
             ParallelReturnBuffer(node->data);
             free(node);
-
-            // The write window just moved: workers paused for room can claim
-            // more chunks.
-            pthread_mutex_lock(&parallel_queue_mutex);
-            parallel_next_write.store(index + 1);
-            pthread_mutex_unlock(&parallel_queue_mutex);
         }
 
-        // Drop anything still queued so no chunk buffer leaks (abort/stop
+        // Drop anything still queued so no piece buffer leaks (abort/stop
         // paths; on a clean finish the queue is already empty).
         {
             pthread_mutex_lock(&parallel_queue_mutex);
@@ -865,6 +1103,7 @@ namespace Actions
                 node = next;
             }
             parallel_queue_head = nullptr;
+            parallel_queue_tail = nullptr;
             parallel_queue_count = 0;
             pthread_mutex_unlock(&parallel_queue_mutex);
         }
@@ -892,60 +1131,74 @@ namespace Actions
         if (num_threads > MAX_PARALLEL_DOWNLOAD_THREADS)
             num_threads = MAX_PARALLEL_DOWNLOAD_THREADS;
 
-        const uint64_t chunk_size = PARALLEL_DOWNLOAD_CHUNK_SIZE;
-        uint64_t num_chunks = (total_size + chunk_size - 1) / chunk_size;
+        const uint64_t part_size = (total_size + (uint64_t)num_threads - 1) / (uint64_t)num_threads;
 
         FS::MkDirs(dest_path, true);
 
-        // Resume when a previous parallel run left a state file (the marker
-        // that this part file belongs to the parallel layout). The state file
-        // is rewritten after every chunk; the part file's size - which grows
-        // one whole chunk at a time, in order - is still used as the resume
-        // point so a state file that lags a crash cannot claim too much.
-        uint64_t start_chunk = 0;
+        // Read the resume sidecar. It is only trusted when it matches the
+        // current layout (magic, version, partition count, file size) and
+        // the part file still holds every landed byte.
+        ParallelState st;
+        memset(&st, 0, sizeof(st));
         bool resume = false;
-        if (FS::GetSize(state) == (int64_t)sizeof(uint64_t))
+        bool sidecar_present = FS::FileExists(state);
+        uint64_t state_sum = 0;
+
+        if (sidecar_present && FS::GetSize(state) == (int64_t)sizeof(ParallelState))
         {
             int f = FS::OpenRead(state);
             if (f >= 0)
             {
-                uint64_t state_completed = 0;
-                bool state_ok = FS::Read(f, &state_completed, sizeof(state_completed)) == (int)sizeof(state_completed) &&
-                                state_completed <= num_chunks;
-                FS::Close(f);
-
-                int64_t part_size = FS::GetSize(part);
-                if (state_ok && part_size >= 0)
+                if (FS::Read(f, &st, sizeof(st)) == (int)sizeof(st) &&
+                    st.magic == PARALLEL_STATE_MAGIC &&
+                    st.version == PARALLEL_STATE_VERSION &&
+                    st.num_parts == (uint32_t)num_threads &&
+                    st.total_size == total_size)
                 {
-                    // The state file must never be ahead of the part file.
-                    // A partial trailing chunk is not counted, so it is
-                    // overwritten on resume.
-                    uint64_t on_disk = (uint64_t)part_size >= total_size
-                                           ? num_chunks
-                                           : (uint64_t)part_size / chunk_size;
-                    if (on_disk >= state_completed && on_disk <= num_chunks)
+                    bool valid = true;
+                    uint64_t max_end = 0;
+                    for (int i = 0; i < num_threads; i++)
                     {
-                        resume = true;
-                        start_chunk = on_disk;
+                        uint64_t pstart = (uint64_t)i * part_size;
+                        uint64_t pend = MIN(pstart + part_size, total_size);
+                        uint64_t psize = pend > pstart ? pend - pstart : 0;
+                        if (st.landed[i] > psize)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        state_sum += st.landed[i];
+                        if (pstart + st.landed[i] > max_end)
+                            max_end = pstart + st.landed[i];
                     }
+
+                    int64_t part_size_on_disk = FS::GetSize(part);
+                    if (valid && state_sum == total_size && part_size_on_disk == (int64_t)total_size)
+                    {
+                        // Every piece landed before the previous run renamed
+                        // it: finish the job.
+                        FS::Close(f);
+                        int ret = FS::Move(part, dest_path) ? 1 : 0;
+                        if (ret)
+                            FS::Rm(state);
+                        retry_message[0] = '\0';
+                        return ret;
+                    }
+
+                    resume = valid && state_sum < total_size && part_size_on_disk >= (int64_t)max_end;
                 }
+                FS::Close(f);
             }
         }
 
         int part_fd = -1;
         if (resume)
         {
-            // Drop any partial trailing chunk so the file ends exactly on a
-            // chunk boundary; the writer appends from there.
-            int64_t keep = (int64_t)MIN(start_chunk * chunk_size, total_size);
-            if (FS::GetSize(part) > keep)
-                truncate(part.c_str(), (off_t)keep);
-
-            part_fd = open(part.c_str(), O_WRONLY | O_APPEND);
+            part_fd = FS::OpenUpdate(part);
             if (part_fd < 0)
             {
-                // A leftover file that cannot even be opened is discarded
-                // and the download starts over.
+                // A leftover file that cannot even be opened is discarded and
+                // the download starts over.
                 FS::Rm(state);
                 FS::Rm(part);
                 resume = false;
@@ -954,27 +1207,85 @@ namespace Actions
 
         if (!resume)
         {
-            FS::Rm(state);
-            FS::Rm(part);
+            // Without a usable sidecar, a leftover part file is a contiguous
+            // prefix from a single-stream resumable run (a parallel run always
+            // leaves a sidecar behind). Derive this run's partition progress
+            // from it: partitions the prefix already covers need no download
+            // and the rest resume from the prefix end.
+            int64_t on_disk = FS::GetSize(part);
+            uint64_t prefix = on_disk > 0 ? (uint64_t)on_disk : 0;
 
-            // No pre-allocation pass: the part file starts empty and grows
-            // chunk by chunk as the writer lands the chunks, in order.
-            part_fd = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (sidecar_present)
+            {
+                // Leftover of a parallel run whose layout this run cannot
+                // reuse (different thread count, changed remote size, or a
+                // torn sidecar). Its pieces landed out of order, so the part
+                // file is not a contiguous prefix: discard both and start
+                // over.
+                FS::Rm(state);
+                FS::Rm(part);
+                prefix = 0;
+            }
+            else if (prefix > 0 && prefix == total_size)
+            {
+                // A finished single-stream download whose rename never ran.
+                retry_message[0] = '\0';
+                return FS::Move(part, dest_path) ? 1 : 0;
+            }
+            else if (prefix > total_size)
+            {
+                // Stale prefix from a larger earlier version of the file:
+                // discard it, matching the single-stream resume path.
+                FS::Rm(part);
+                prefix = 0;
+            }
+
+            memset(&st, 0, sizeof(st));
+            st.magic = PARALLEL_STATE_MAGIC;
+            st.version = PARALLEL_STATE_VERSION;
+            st.num_parts = (uint32_t)num_threads;
+            st.total_size = total_size;
+
+            state_sum = 0;
+            if (prefix > 0)
+            {
+                for (int i = 0; i < num_threads; i++)
+                {
+                    uint64_t pstart = (uint64_t)i * part_size;
+                    uint64_t pend = MIN(pstart + part_size, total_size);
+                    uint64_t covered = prefix >= pend ? pend - pstart
+                                                      : (prefix > pstart ? prefix - pstart : 0);
+                    st.landed[i] = covered;
+                    state_sum += covered;
+                }
+                part_fd = FS::OpenUpdate(part);
+            }
+            else
+            {
+                part_fd = FS::Create(part);
+            }
+
             if (part_fd < 0)
             {
-                // The filesystem would not hold a new file. Fall back to
-                // the single-stream resumable download.
+                // The part file cannot be reused or created. Fall back to the
+                // single-stream resumable download.
+                FS::Rm(state);
+                FS::Rm(part);
                 return DownloadFileResumable(src, dest, total_size);
             }
 
-            // Write the zeroed state file.
+            // The sidecar is mandatory: every parallel run must leave one
+            // behind, otherwise a later run cannot tell scattered pieces from
+            // a contiguous prefix.
             int f = FS::Create(state);
-            if (f >= 0)
+            if (f < 0)
             {
-                uint64_t zero = 0;
-                FS::Write(f, &zero, sizeof(zero));
-                FS::Close(f);
+                FS::Close(part_fd);
+                FS::Rm(part);
+                return DownloadFileResumable(src, dest, total_size);
             }
+            FS::Write(f, &st, sizeof(st));
+            FS::Close(f);
         }
 
         if (part_fd < 0)
@@ -985,32 +1296,45 @@ namespace Actions
 
         int state_file = FS::OpenUpdate(state);
 
-        uint64_t already = MIN(start_chunk * chunk_size, total_size);
+        // The sidecar (or the converted single-stream prefix) accounts for
+        // the bytes already on disk.
+        uint64_t already = state_sum;
 
-        if (start_chunk > 0)
+        if (already > 0)
             SetResumeMessage(already);
         else
             retry_message[0] = '\0';
+
+        {
+            int64_t on_disk = FS::GetSize(part);
+            pthread_mutex_lock(&parallel_alloc_mutex);
+            parallel_allocated = on_disk > 0 ? (uint64_t)on_disk : 0;
+            pthread_mutex_unlock(&parallel_alloc_mutex);
+        }
 
         pthread_mutex_lock(&parallel_mutex);
         parallel_progress = already;
         bytes_transfered = (int64_t)already;
         pthread_mutex_unlock(&parallel_mutex);
 
-        parallel_next_chunk = start_chunk;
-        parallel_next_write = start_chunk;
         parallel_abort = false;
-        parallel_workers_alive.store(0);
-        parallel_threads_running.store(0);
+        parallel_workers_remaining.store(num_threads);
 
+        pthread_mutex_lock(&parallel_queue_mutex);
         parallel_queue_head = nullptr;
+        parallel_queue_tail = nullptr;
         parallel_queue_count = 0;
         parallel_queue_cap = PARALLEL_DOWNLOAD_QUEUE_CHUNKS;
+        pthread_mutex_unlock(&parallel_queue_mutex);
 
         ParallelJob job;
         job.src = src;
+        job.part_path = part;
         job.total_size = total_size;
-        job.num_chunks = num_chunks;
+        job.num_parts = (uint64_t)num_threads;
+        job.part_size = part_size;
+        job.total_landed = already;
+        memcpy(job.landed, st.landed, sizeof(job.landed));
         job.error[0] = '\0';
         job.fd = part_fd;
         job.state_file = state_file;
@@ -1022,10 +1346,10 @@ namespace Actions
         pthread_attr_init(&thread_attr);
         pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
 
-        // One writer lands the queued chunks in order; the workers claim and
-        // fetch chunks out of order and publish them to the queue. A worker
-        // that fails to start only costs throughput: the surviving workers
-        // claim every remaining chunk between them.
+        // One writer lands pieces as they arrive, in any order; one worker
+        // per partition streams its range and publishes the pieces. A worker
+        // that fails to start only costs its own partition: the job ends
+        // incomplete and the next run resumes it.
         pthread_t writer_thread;
         bool writer_ok = false;
         parallel_threads_running.fetch_add(1);
@@ -1036,42 +1360,48 @@ namespace Actions
 
         if (!writer_ok)
         {
-            // Without the writer nothing can be landed in order. Fall back to
-            // the single-stream resumable download; the part file, if any,
-            // stays for that path to resume from, while the state file only
-            // describes the parallel layout and is dropped.
+            // Without the writer nothing can be landed. Fall back to the
+            // single-stream resumable download. The part file must go too:
+            // pieces land out of order, so it is not a valid prefix for the
+            // single-stream resume path.
             close(part_fd);
             if (state_file >= 0)
                 FS::Close(state_file);
             FS::Rm(state);
+            FS::Rm(part);
             pthread_attr_destroy(&thread_attr);
             return DownloadFileResumable(src, dest, total_size);
         }
 
+        ParallelPartArg args[MAX_PARALLEL_DOWNLOAD_THREADS];
         int num_workers = 0;
         for (int i = 0; i < num_threads; i++)
         {
-            // Claim the worker slot before the thread can run, so a worker
-            // that fails to acquire a connection is accounted for even if it
-            // wins the race against the next iteration.
-            parallel_workers_alive.fetch_add(1);
+            args[i].job = &job;
+            args[i].index = i;
+            args[i].start = (uint64_t)i * part_size;
+            args[i].end = MIN(args[i].start + part_size, total_size);
+            args[i].resume_at = args[i].start + job.landed[i];
+
+            // Claim the thread slot before the thread can run, so a worker
+            // that fails to start is still accounted for.
             parallel_threads_running.fetch_add(1);
             pthread_t worker_thread;
-            if (pthread_create(&worker_thread, &thread_attr, ParallelChunkThread, &job) != 0)
+            if (pthread_create(&worker_thread, &thread_attr, ParallelPartThread, &args[i]) != 0)
             {
-                parallel_workers_alive.fetch_sub(1);
                 parallel_threads_running.fetch_sub(1);
+                ParallelJobError(&job, "failed to start worker %d", i);
+                parallel_workers_remaining.fetch_sub(1);
                 continue;
             }
             num_workers++;
         }
         pthread_attr_destroy(&thread_attr);
 
-        // Workers stop once every chunk has been claimed or the job aborts;
-        // the writer stops once every chunk has landed or the job aborts.
-        // pte's pthread_join busy-polls with sysThreadYield(), and waiting on
-        // the pipeline's condition variable would consume wakeups meant for
-        // the workers/writer, so poll the completion counter with a short
+        // Workers stop once their partition is streamed or the job aborts;
+        // the writer stops once every piece has landed, the job aborts, or no
+        // worker is left to feed it. pte's pthread_join busy-polls with
+        // sysThreadYield(), so poll the completion counter with a short
         // sleep instead.
         while (parallel_threads_running.load() > 0)
             sysUsleep(1000);
@@ -1080,12 +1410,12 @@ namespace Actions
         if (state_file >= 0)
             FS::Close(state_file);
 
-        // Release the chunk buffers that were kept for reuse by this job.
+        // Release the piece buffers that were kept for reuse by this job.
         for (int i = 0; i < parallel_buffer_pool_count; i++)
             free(parallel_buffer_pool[i]);
         parallel_buffer_pool_count = 0;
 
-        bool all_done = (parallel_next_write.load() == num_chunks) && !stop_activity;
+        bool all_done = (job.total_landed == total_size) && !stop_activity;
 
         if (all_done)
         {
@@ -1097,7 +1427,7 @@ namespace Actions
         }
 
         // Keep the part file and state file so the next run can resume from
-        // the first chunk that is missing.
+        // the first missing piece of each partition.
         if (job.error[0] != '\0')
             snprintf(parallel_error, sizeof(parallel_error), "%s", job.error);
         return 0;

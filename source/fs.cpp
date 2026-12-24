@@ -280,6 +280,7 @@ namespace FS
         entry.directory = path;
         entry.name = "..";
         sprintf(entry.display_size, "%s", lang_strings[STR_FOLDER]);
+        sprintf(entry.rights, "%s", "rwxrwxrwx");
         entry.path = path;
         entry.file_size = 0;
         entry.isDir = true;
@@ -325,6 +326,11 @@ namespace FS
                 }
                 struct stat file_stat = {0};
                 stat(entry.path.c_str(), &file_stat);
+                // Derive the 9-character permission string (rwxrwxrwx) from the
+                // stat mode, matching the web UI's expected rights format.
+                for (int ri = 0; ri < 9; ri++)
+                    entry.rights[ri] = (file_stat.st_mode & (S_IRUSR >> ri)) ? "rwx"[ri % 3] : '-';
+                entry.rights[9] = '\0';
                 struct tm tm = *localtime(&file_stat.st_mtime);
 
                 /*

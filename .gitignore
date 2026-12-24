@@ -7,3 +7,4 @@ build
 *.elf.map
 web/node_modules
 web/*.tsbuildinfo
+source/server/HTTP_SERVER_PLAN.md

@@ -1,0 +1,53 @@
+diff --git a/src/microhttpd/mhd_sockets.h b/src/microhttpd/mhd_sockets.h
+--- a/src/microhttpd/mhd_sockets.h
++++ b/src/microhttpd/mhd_sockets.h
+@@ -846,7 +846,48 @@
+ #  define MHD_SCKT_LOCAL AF_UNIX
+ #endif /* AF_UNIX */
+ 
+-#if defined(MHD_POSIX_SOCKETS) && defined(MHD_SCKT_LOCAL)
++#if defined(__lv2ppu__)
++/* **************** PS3 (PS3DEV SDK) missing types **********
++   The SDK headers do not provide struct sockaddr_storage.  Define it
++   with the RFC 2553 layout (128 bytes, alignment forced to 8 via the
++   double member) - the same layout libsmb2 uses for its PS3 compat
++   layer.  Because PS3 sockaddrs are BSD-style and carry a length byte
++   at offset 0, the family field mirrors that layout (ss_len at 0,
++   ss_family at 1) so that raw sockaddrs memcpy'd into the storage by
++   the daemon can be read back correctly. */
++#define _MHD_SS_MAXSIZE 128
++#define _MHD_SS_ALIGNSIZE (sizeof (double))
++#define _MHD_SS_PAD1SIZE (_MHD_SS_ALIGNSIZE - sizeof (unsigned char) * 2)
++#define _MHD_SS_PAD2SIZE (_MHD_SS_MAXSIZE - sizeof (unsigned char) * 2 - \
++                          _MHD_SS_PAD1SIZE - _MHD_SS_ALIGNSIZE)
++
++struct sockaddr_storage
++{
++#ifdef HAVE_STRUCT_SOCKADDR_SA_LEN
++  unsigned char ss_len;     /* BSD sockaddr length byte (offset 0) */
++  unsigned char ss_family;  /* address family (offset 1) */
++#else
++  unsigned short ss_family;
++#endif
++  char __ss_pad1[_MHD_SS_PAD1SIZE];
++  double __ss_align;        /* force desired structure alignment */
++  char __ss_pad2[_MHD_SS_PAD2SIZE];
++};
++
++/* The SDK has no netinet/tcp.h, but the stack accepts
++   setsockopt(IPPROTO_TCP, TCP_NODELAY) (libsmb2 relies on it too). */
++#define TCP_NODELAY 1
++#endif /* __lv2ppu__ */
++
++#if defined(__lv2ppu__)
++/* **************** PS3 (PS3DEV SDK) socketpair emulation **********
++   The PS3 userspace API provides neither socketpair() nor pipe()
++   nor eventfd, so a pair of connected non-blocking UDP sockets over
++   the loopback address is used to emulate a socketpair.  This backs
++   the ITC (inter-thread communication) implementation. */
++int MHD_ps3_socket_pair_nblk_ (MHD_socket fdarr[2]);
++#  define MHD_socket_pair_nblk_(fdarr) MHD_ps3_socket_pair_nblk_ ((fdarr))
++#elif defined(MHD_POSIX_SOCKETS) && defined(MHD_SCKT_LOCAL)
+ #  define MHD_socket_pair_(fdarr) \
+     (! socketpair (MHD_SCKT_LOCAL, SOCK_STREAM, 0, (fdarr)))
+ #  if defined(HAVE_SOCK_NONBLOCK)

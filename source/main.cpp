@@ -20,6 +20,7 @@
 #include "config.h"
 #include "gui.h"
 #include "lang.h"
+#include "server/http_server.h"
 #include "util.h"
 
 ImVec4 ColorFromBytes(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255)
@@ -273,12 +274,16 @@ int main()
 	CONFIG::LoadConfig();
 	InitImgui();
 
+	if (!HttpServer::Start())
+		LOG("HTTP server could not start on port %d", http_server_port);
+
 	ImGui_ImplTiny3D_Init();
 	tiny3d_UserViewport(1, 0, 0, Video_Resolution.width/848.0f, Video_Resolution.height/512.0f, 0, 0);
 
 	GUI::RenderLoop();
 
 	// Cleanup
+	HttpServer::Stop();
 	ImGui_ImplTiny3D_Shutdown();
 	ImGui::DestroyContext();
 	netDeinitialize();

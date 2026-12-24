@@ -5,3 +5,5 @@ build
 .vscode
 *.pkg
 *.elf.map
+web/node_modules
+web/*.tsbuildinfo

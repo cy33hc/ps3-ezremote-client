@@ -13,6 +13,10 @@
 #define APP_FOLDER "/dev_hdd0/game/RMTC00001/USRDIR"
 #define APP_FONTS_DIR APP_FOLDER "/fonts"
 #define APP_LANGS_DIR APP_FOLDER "/langs"
+// The web UI build (web/ -> npm run build) emits into pkgfiles/USRDIR/web,
+// which becomes this directory on the console; the HTTP server's "/" root
+// context maps onto it (see source/server/http_server.cpp).
+#define WEB_ASSETS_DIR APP_FOLDER "/web"
 
 #define APP_ID "ezremote-client"
 #define DATA_PATH "/dev_hdd0/tmp/" APP_ID

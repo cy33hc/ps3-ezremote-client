@@ -1,0 +1,19 @@
+diff --git a/src/microhttpd/daemon.c b/src/microhttpd/daemon.c
+--- a/src/microhttpd/daemon.c
++++ b/src/microhttpd/daemon.c
+@@ -7962,6 +7962,15 @@
+   if (0 != (*pflags & MHD_USE_THREAD_PER_CONNECTION))
+     *pflags |= MHD_USE_INTERNAL_POLLING_THREAD; /* Force enable, log warning later if needed */
+ 
++#if defined(__lv2ppu__) && defined(HAVE_POLL)
++  /* PS3 (PS3DEV SDK): the SDK's select() is broken and the huge POSIX
++     socket handles (0x4000000F...) cannot index fd_set bitmasks, so
++     the poll backend is the only usable one.  Force it unless another
++     backend was explicitly requested (or AUTO, which picks poll). */
++  if (0 == (*pflags & (MHD_USE_POLL | MHD_USE_EPOLL | MHD_USE_AUTO)))
++    *pflags |= MHD_USE_POLL;
++#endif /* __lv2ppu__ && HAVE_POLL */
++
+ #ifndef HAVE_INET6
+   if (0 != (*pflags & MHD_USE_IPv6))
+     return NULL;

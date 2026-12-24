@@ -1,0 +1,145 @@
+diff --git a/src/microhttpd/mhd_sockets.c b/src/microhttpd/mhd_sockets.c
+--- a/src/microhttpd/mhd_sockets.c
++++ b/src/microhttpd/mhd_sockets.c
+@@ -416,7 +416,33 @@
+ int
+ MHD_socket_nonblocking_ (MHD_socket sock)
+ {
+-#if defined(MHD_POSIX_SOCKETS)
++#if defined(__lv2ppu__)
++  /* PS3 (PS3DEV SDK): set the non-blocking mode via the SDK's socket
++     option SO_NBIO and, best effort, via the standard O_NONBLOCK file
++     status flag.  Success is reported if either mechanism is accepted
++     (socket FDs may not be reachable through the generic fcntl()). */
++  int on = 1;
++  int flags;
++  int ok = 0;
++
++  if (0 == setsockopt (sock,
++                       SOL_SOCKET,
++                       SO_NBIO,
++                       &on,
++                       sizeof (on)))
++    ok = 1;
++  flags = fcntl (sock,
++                 F_GETFL);
++  if (-1 != flags)
++    {
++      if (((flags | O_NONBLOCK) == flags) ||
++          (0 == fcntl (sock,
++                       F_SETFL,
++                       flags | O_NONBLOCK)))
++        ok = 1;
++    }
++  return ok;
++#elif defined(MHD_POSIX_SOCKETS)
+   int flags;
+ 
+   flags = fcntl (sock,
+@@ -441,6 +467,106 @@
+ }
+ 
+ 
++#if defined(__lv2ppu__)
++/**
++ * Create a pair of mutually connected non-blocking UDP sockets over
++ * the loopback address.
++ *
++ * The PS3 userspace API provides neither socketpair() nor pipe() nor
++ * eventfd, so this function emulates a socketpair using two connected
++ * UDP sockets bound to 127.0.0.1.  It serves as the platform's
++ * inter-thread communication (ITC) backend for libmicrohttpd.
++ *
++ * @param fdarr array to receive the two sockets
++ * @return non-zero if succeeded, zero otherwise
++ */
++int
++MHD_ps3_socket_pair_nblk_ (MHD_socket fdarr[2])
++{
++  struct sockaddr_in addr;
++  socklen_t addr_len;
++  MHD_socket s0;
++  MHD_socket s1;
++  unsigned port;
++
++  s0 = socket (AF_INET,
++               SOCK_DGRAM,
++               0);
++  if (MHD_INVALID_SOCKET == s0)
++    return 0;
++
++  memset (&addr, 0, sizeof (addr));
++  addr.sin_len = sizeof (addr);
++  addr.sin_family = AF_INET;
++  addr.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
++  /* Prefer an ephemeral port assigned by the kernel; fall back to
++     trying a few ports from the dynamic port range. */
++  addr.sin_port = htons (0);
++  if (0 != bind (s0,
++                 (struct sockaddr *) &addr,
++                 sizeof (addr)))
++    {
++      int success = 0;
++
++      for (port = 49152; port < 49168; port++)
++        {
++          addr.sin_port = htons ((unsigned short) port);
++          if (0 == bind (s0,
++                         (struct sockaddr *) &addr,
++                         sizeof (addr)))
++            {
++              success = 1;
++              break;
++            }
++        }
++      if (! success)
++        {
++          MHD_socket_close_ (s0);
++          return 0;
++        }
++    }
++
++  addr_len = sizeof (addr);
++  if (0 != getsockname (s0,
++                        (struct sockaddr *) &addr,
++                        &addr_len))
++    {
++      MHD_socket_close_ (s0);
++      return 0;
++    }
++
++  s1 = socket (AF_INET,
++               SOCK_DGRAM,
++               0);
++  if (MHD_INVALID_SOCKET == s1)
++    {
++      MHD_socket_close_ (s0);
++      return 0;
++    }
++  if (0 != connect (s1,
++                    (struct sockaddr *) &addr,
++                    addr_len))
++    {
++      MHD_socket_close_ (s0);
++      MHD_socket_close_ (s1);
++      return 0;
++    }
++
++  if ((! MHD_socket_nonblocking_ (s0)) ||
++      (! MHD_socket_nonblocking_ (s1)))
++    {
++      MHD_socket_close_ (s0);
++      MHD_socket_close_ (s1);
++      return 0;
++    }
++
++  fdarr[0] = s0;
++  fdarr[1] = s1;
++  return 1;
++}
++#endif /* __lv2ppu__ */
++
++
+ /**
+  * Change socket options to be non-inheritable.
+  *

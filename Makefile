@@ -34,16 +34,16 @@ SCETOOL_FLAGS	+=
 #---------------------------------------------------------------------------------
 TARGET		:=	$(notdir $(CURDIR))
 BUILD		:=	build
-SOURCES		:=	source source/imgui source/clients source/pugixml
+SOURCES		:=	source source/imgui source/clients source/pugixml source/server
 DATA		:=	data
 SHADERS		:=	shaders
-INCLUDES	:=	source source/imgui source/clients source/pugixml
+INCLUDES	:=	source source/imgui source/clients source/pugixml source/server
 PKGFILES    :=  pkgfiles
 
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project
 #---------------------------------------------------------------------------------
-LIBS		:=	 $(DEBUG_LIBS) -ljson-c -larchive -llzma -lbzip2 -lzip -llexbor_static -lcurl -lhttpclient -lssh2 -lsmb2 -lnfs -lpolarssl -lmbedtls -lmbedx509 -lmbedcrypto -lcrypto -lpthread -ltiny3d -lrsx -lsimdmath -lgcm_sys -lio -lsysutil -lrt -llv2 -lnet -lsysmodule -lm -lz -lstdc++ -lsysfs
+LIBS		:=	 $(DEBUG_LIBS) -ljson-c -larchive -llzma -lbzip2 -lzip -llexbor_static -lcurl -lhttpclient -lssh2 -lsmb2 -lnfs -lpolarssl -lmbedtls -lmbedx509 -lmbedcrypto -lcrypto -lmicrohttpd -lpthread -ltiny3d -lrsx -lsimdmath -lgcm_sys -lio -lsysutil -lrt -llv2 -lnet -lsysmodule -lm -lz -lstdc++ -lsysfs
 
 
 #---------------------------------------------------------------------------------

@@ -64,6 +64,12 @@ namespace FS
     std::vector<std::string> ListFiles(const std::string &path);
     std::vector<DirEntry> ListDir(const std::string &path, int *err);
 
+    // Creates a uniquely named empty staging file under DATA_PATH ("<prefix>
+    // _<counter>") and returns its path, or "" when it could not be created.
+    // Concurrent workers (HTTP request threads, remote copy threads) each get
+    // their own file; the caller removes it with Rm when done.
+    std::string CreateTempFile(const std::string &prefix);
+
     int hasEndSlash(const char *path);
 
     int Head(const std::string &path, void* buffer, uint16_t len);

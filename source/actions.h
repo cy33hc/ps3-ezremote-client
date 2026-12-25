@@ -2,6 +2,7 @@
 #define ACTIONS_H
 
 #include "common.h"
+#include "pkg_header.h"
 
 extern "C" {
 #include <pthread.h>
@@ -137,6 +138,22 @@ namespace Actions
     // int DownloadAndInstallPkg(const std::string &filename, pkg_header *header);
     void CreateLocalFile(char *filename);
     void CreateRemoteFile(char *filename);
+
+    // Client-parameterized remote tree operations for worker threads that
+    // must not touch RemotePool::CurrentClient() or the native activity
+    // globals (the web HTTP handlers). DeleteRemoteTree empties a folder
+    // bottom-up; CopyRemoteTree mirrors a remote tree through local staging
+    // files (only WebDAV has a server-side Copy); CopyLocalToRemoteTree
+    // uploads a local tree (the async copy_from_local job). All return false
+    // on the first failure and leave the tree partially done.
+    bool DeleteRemoteTree(RemoteClient *client, const std::string &path, int depth = 0);
+    bool CopyRemoteTree(RemoteClient *client, const std::string &src, const std::string &dest, bool is_dir, int depth = 0);
+    bool CopyLocalToRemoteTree(RemoteClient *client, const std::string &src, const std::string &dest, bool is_dir, int depth = 0);
+
+    // Downloads a remote PKG and installs it locally (web install_pkg).
+    // Synchronous on purpose: the caller owns the client. Mirrors the native
+    // DownloadAndInstallPkg without its activity/progress globals.
+    int InstallPkgByDownload(RemoteClient *client, const std::string &path, PKGHeader *header);
 }
 
 #ifdef __cplusplus

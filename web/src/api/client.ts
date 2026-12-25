@@ -8,14 +8,6 @@ export interface DirEntry {
   type: "dir" | "file";
 }
 
-export interface InstallUrlOptions {
-  url: string;
-  use_alldebrid: boolean;
-  use_realdebrid: boolean;
-  use_disk_cache: boolean;
-  enable_rpi: boolean;
-}
-
 export interface DownloadUrlOptions {
   url: string;
   dest: string;
@@ -156,10 +148,6 @@ export async function edit(item: string, content: string): Promise<void> {
   await request("/__local__/edit", { item, content });
 }
 
-export async function installFromUrl(options: InstallUrlOptions): Promise<void> {
-  await request("/__local__/install_url", options);
-}
-
 export async function downloadFromUrl(options: DownloadUrlOptions): Promise<void> {
   await request("/__local__/download_url", options);
 }
@@ -172,8 +160,6 @@ export interface ServerProfile {
   type: number;
   httpServerType: string;
   defaultDirectory: string;
-  enableRpi: boolean;
-  enableDiskCache: boolean;
   /** Extra attempts after the first for this server's resumable transfers. */
   transferRetries: number;
   /** Worker threads for this server's parallel downloads. */
@@ -197,8 +183,6 @@ export interface ServerInput {
   password?: string;
   httpServerType: string;
   defaultDirectory: string;
-  enableRpi: boolean;
-  enableDiskCache: boolean;
   /** Omitted to keep the stored per-server values. */
   transferRetries?: number;
   parallelDownloadThreads?: number;
@@ -239,10 +223,6 @@ export async function disconnectRemote(site: string): Promise<void> {
   await request("/__remote__/disconnect", { site });
 }
 
-export function remoteDownloadUrl(site: string, path: string): string {
-  return `/__remote__/download?site=${encodeURIComponent(site)}&path=${encodeURIComponent(path)}`;
-}
-
 export async function remoteMkdir(site: string, path: string): Promise<void> {
   await request("/__remote__/mkdir", { site, path });
 }
@@ -275,28 +255,16 @@ export async function removeFavorite(index: number): Promise<void> {
 export interface Settings {
   language: string;
   languages: string[];
-  autoDeleteTmpPkg: boolean;
   showHiddenFiles: boolean;
   tempFolder: string;
-  enableBackgroundDownload: boolean;
-  showActivityDialog: boolean;
-  minimumBackgroundFileSize: number;
   /** Transfers larger than this resume through a .part file (bytes). */
   resumeFileSize: number;
-  headlessMode: boolean;
-  httpServerPort: number;
   compressedFilePath: string;
-  hasAllDebridKey: boolean;
   hasWebPassword: boolean;
-  webSessionTimeout: number;
-  hasRealDebridKey: boolean;
 }
 
-export type SettingsPatch = Partial<
-  Omit<Settings, "languages" | "hasAllDebridKey" | "hasRealDebridKey" | "hasWebPassword">
-> & {
-  alldebridApiKey?: string;
-  realdebridApiKey?: string;
+/** Fields the console applies on save; `languages` and `hasWebPassword` are read-only. */
+export type SettingsPatch = Partial<Omit<Settings, "languages" | "hasWebPassword">> & {
   /** Empty string removes the password; omit to keep the stored one. */
   webPassword?: string;
 };
@@ -392,42 +360,6 @@ export async function copyFromRemote(site: string, items: CopyItem[], dest: stri
   return startCopy("/__local__/copy_from_remote", site, items, dest, overwrite, skip);
 }
 
-export interface BgDownload {
-  path: string;
-  loaded: number;
-  size: number;
-  /** 0 Pending, 1 Downloading, 2 Resumed, 3 Failed, 4 Success */
-  state: number;
-}
-
-export async function bgDownloads(): Promise<BgDownload[]> {
-  const data = await request<{ result: BgDownload[] }>("/__local__/bg_downloads");
-  return Array.isArray(data.result) ? data.result : [];
-}
-
-/** Empty string when the ezRemote server is not reachable. */
-export interface ServerStatus {
-  version: string;
-  /** Console language; the poll doubles as the language signal. */
-  language: string;
-}
-
-export async function ezremoteStatus(): Promise<ServerStatus> {
-  const data = await request<{ version?: string; language?: string }>("/__local__/ezremote_server/version");
-  return {
-    version: typeof data.version === "string" ? data.version : "",
-    language: typeof data.language === "string" ? data.language : "",
-  };
-}
-
-export async function ezremoteStop(): Promise<void> {
-  await request("/__local__/ezremote_server/stop", {});
-}
-
-export async function ezremoteRestart(): Promise<void> {
-  await request("/__local__/ezremote_server/restart", {});
-}
-
 export interface RemotePkgInfo {
   params: Record<string, string>;
   hasIcon: boolean;
@@ -486,10 +418,6 @@ export async function cancelActivity(id: number): Promise<void> {
 export async function activities(): Promise<Activity[]> {
   const data = await request<Activity[]>("/__local__/activities");
   return Array.isArray(data) ? data : [];
-}
-
-export async function clearBgDownloads(): Promise<void> {
-  await request("/__local__/bg_downloads/clear", {});
 }
 
 export async function remoteCopy(site: string, items: string[], dest: string): Promise<void> {

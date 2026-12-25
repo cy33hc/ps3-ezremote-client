@@ -46,6 +46,10 @@
 #define CONFIG_REMOTE_DEFAULT_DIRECTORY "remote_server_default_directory"
 #define CONFIG_ENABLE_BACKGROUND_DOWNLOAD "remote_server_enable_background_download"
 
+#define CONFIG_HTTP_SERVER "HttpServer"
+#define CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH "compressed_files_path"
+#define CONFIG_HTTP_SERVER_WEB_PASSWORD "web_password"
+
 #define CONFIG_VERSION "config_version"
 #define CONFIG_VERSION_NUM 1
 
@@ -67,6 +71,9 @@
 #define POOL_MAX_CHECKED_OUT 15
 #define POOL_MAX_PER_SITE POOL_MAX_CHECKED_OUT
 #define MAX_PARALLEL_DOWNLOAD_THREADS 6
+
+#define CONFIG_FAVORITE_URLS "favorite_urls"
+#define MAX_FAVORITE_URLS 30
 
 #define HTTP_SERVER_APACHE "Apache"
 #define HTTP_SERVER_MS_IIS "Microsoft IIS"
@@ -114,6 +121,7 @@ extern std::vector<std::string> http_servers;
 extern std::set<std::string> text_file_extensions;
 extern std::set<std::string> image_file_extensions;
 extern std::map<std::string, RemoteSettings> site_settings;
+extern char favorite_urls[MAX_FAVORITE_URLS][512];
 extern char local_directory[255];
 extern char remote_directory[255];
 extern char app_ver[6];
@@ -139,7 +147,15 @@ namespace CONFIG
     void SaveConfig();
     void SaveGlobalConfig();
     void SaveLocalDirecotry(const std::string &path);
+    void SaveSiteConfig(const std::string &site);
+    void SaveLastSite(const std::string &site);
     void SaveFavoriteUrl(int index, char *url);
     void SetClientType(RemoteSettings *settings);
+
+    // Web UI password, stored encrypted in [HttpServer] like site passwords.
+    // The HTTP server keeps a runtime copy and owns every change; GetWebPassword
+    // seeds it at startup and SetWebPassword persists updates (empty clears).
+    std::string GetWebPassword();
+    void SetWebPassword(const std::string &plain);
 }
 #endif

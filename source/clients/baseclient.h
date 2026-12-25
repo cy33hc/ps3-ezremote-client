@@ -47,7 +47,7 @@ public:
     static int SocketOptCallback(void* ptr, int fd, uint32_t socktype);
 
 protected:
-    CHTTPClient *client;
+    CHTTPClient *client = nullptr;
     std::string base_path;
     std::string host_url;
     char response[512];

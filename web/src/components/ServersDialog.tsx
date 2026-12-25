@@ -18,8 +18,6 @@ interface FormState {
   password: string;
   httpServerType: string;
   defaultDirectory: string;
-  enableRpi: boolean;
-  enableDiskCache: boolean;
   transferRetries: string;
   parallelDownloadThreads: string;
 }
@@ -31,9 +29,6 @@ function toForm(profile: ServerProfile): FormState {
     password: "",
     httpServerType: profile.httpServerType,
     defaultDirectory: profile.defaultDirectory || "/",
-    enableRpi: profile.enableRpi,
-    // A stored profile can predate the dependency; never show it enabled.
-    enableDiskCache: profile.enableRpi && profile.enableDiskCache,
     transferRetries: String(profile.transferRetries ?? 3),
     parallelDownloadThreads: String(profile.parallelDownloadThreads ?? 2),
   };
@@ -101,8 +96,6 @@ export function ServersDialog({ onClose, onChanged }: ServersDialogProps) {
         password: form.password ? form.password : undefined,
         httpServerType: form.httpServerType,
         defaultDirectory: form.defaultDirectory.trim() || "/",
-        enableRpi: form.enableRpi,
-        enableDiskCache: form.enableRpi && form.enableDiskCache,
         transferRetries: Math.min(20, Math.max(0, Number(form.transferRetries) || 0)),
         parallelDownloadThreads: Math.min(6, Math.max(1, Number(form.parallelDownloadThreads) || 1)),
       });
@@ -288,24 +281,6 @@ export function ServersDialog({ onClose, onChanged }: ServersDialogProps) {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-x-5 gap-y-2 pt-1">
-                  <Check
-                    label="Enable RPI"
-                    checked={form.enableRpi}
-                    onChange={(value) =>
-                      // The disk cache only applies to the streaming path RPI
-                      // enables, so it cannot outlive it.
-                      setForm({ ...form, enableRpi: value, enableDiskCache: value ? form.enableDiskCache : false })
-                    }
-                  />
-                  <Check
-                    label="Disk cache"
-                    checked={form.enableDiskCache && form.enableRpi}
-                    disabled={!form.enableRpi}
-                    onChange={(value) => setForm({ ...form, enableDiskCache: value })}
-                  />
-                </div>
-
                 {error ? (
                   <p className="flex items-start gap-2 rounded-lg border border-rose-400/30 bg-rose-400/10 px-3 py-2 text-xs text-rose-400">
                     <Icon name="alert" size={14} className="mt-px shrink-0" />
@@ -329,35 +304,6 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
     <label className="block">
       <span className="block text-xs font-medium text-mist-500">{label}</span>
       <span className="mt-1 block">{children}</span>
-    </label>
-  );
-}
-
-function Check({
-  label,
-  checked,
-  onChange,
-  disabled = false,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (value: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <label
-      className={`flex items-center gap-2 text-xs ${
-        disabled ? "cursor-default text-mist-500/60" : "cursor-pointer text-mist-300"
-      }`}
-    >
-      <input
-        type="checkbox"
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-        className="size-3.5 accent-accent-500 disabled:opacity-40"
-      />
-      {label}
     </label>
   );
 }

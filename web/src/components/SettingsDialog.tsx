@@ -16,9 +16,6 @@ const MB = 1024 * 1024;
 
 export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [allDebrid, setAllDebrid] = useState("");
-  const [realDebrid, setRealDebrid] = useState("");
-  const [minSizeMb, setMinSizeMb] = useState("0");
   const [resumeSizeMb, setResumeSizeMb] = useState("100");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -33,7 +30,6 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
       .then((data) => {
         if (cancelled) return;
         setSettings(data);
-        setMinSizeMb(String(Math.round(data.minimumBackgroundFileSize / MB)));
         setResumeSizeMb(String(Math.round(data.resumeFileSize / MB)));
       })
       .catch((cause: unknown) => {
@@ -60,19 +56,10 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
 
       await api.saveSettings({
         language: settings.language,
-        autoDeleteTmpPkg: settings.autoDeleteTmpPkg,
         showHiddenFiles: settings.showHiddenFiles,
         tempFolder: settings.tempFolder,
-        enableBackgroundDownload: settings.enableBackgroundDownload,
-        showActivityDialog: settings.showActivityDialog,
-        minimumBackgroundFileSize: Math.max(0, Number(minSizeMb) || 0) * MB,
         resumeFileSize: Math.min(2000, Math.max(0, Number(resumeSizeMb) || 0)) * MB,
-        headlessMode: settings.headlessMode,
-        httpServerPort: settings.httpServerPort,
         compressedFilePath: settings.compressedFilePath,
-        webSessionTimeout: Math.max(1, Number(settings.webSessionTimeout) || 60),
-        alldebridApiKey: allDebrid ? allDebrid : undefined,
-        realdebridApiKey: realDebrid ? realDebrid : undefined,
         webPassword: removeWebPassword ? "" : webPassword ? webPassword : undefined,
       });
       onSaved();
@@ -91,7 +78,7 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
   return (
     <Modal
       title="Settings"
-      subtitle="Stored on the console. Server port and web server changes apply after a restart."
+      subtitle="Stored on the console."
       width="max-w-3xl"
       panelClassName="min-h-[22rem] sm:min-h-0 [@media(max-height:520px)]:min-h-[30rem]"
       onClose={onClose}
@@ -130,29 +117,10 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
             <Field label="Temp folder">
               <input value={settings.tempFolder} onChange={(event) => update("tempFolder", event.target.value)} className="input font-mono" />
             </Field>
-            <Check label="Delete temporary package after install" checked={settings.autoDeleteTmpPkg} onChange={(value) => update("autoDeleteTmpPkg", value)} />
             <Check label="Show hidden files" checked={settings.showHiddenFiles} onChange={(value) => update("showHiddenFiles", value)} />
-            <Check
-              label="Open the activities dialog when a new activity starts"
-              checked={settings.showActivityDialog}
-              onChange={(value) => update("showActivityDialog", value)}
-            />
           </Section>
 
           <Section title="Downloads">
-            <Check
-              label="Download in the background"
-              checked={settings.enableBackgroundDownload}
-              onChange={(value) => update("enableBackgroundDownload", value)}
-            />
-            <Field label="Minimum size for background download (MB)">
-              <input
-                value={minSizeMb}
-                onChange={(event) => setMinSizeMb(event.target.value)}
-                inputMode="numeric"
-                className="input w-32 font-mono"
-              />
-            </Field>
             <Field label="Resume upload/download file size (MB)">
               <input
                 value={resumeSizeMb}
@@ -164,68 +132,25 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
             <p className="text-[11px] text-mist-500">
               Max retries and parallel download threads are configured per server in the servers dialog.
             </p>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label={`${t("AllDebrid API key")}${settings.hasAllDebridKey ? ` ${t("(stored)")}` : ""}`}>
-                <input
-                  type="password"
-                  value={allDebrid}
-                  onChange={(event) => setAllDebrid(event.target.value)}
-                  placeholder={settings.hasAllDebridKey ? "unchanged" : "empty"}
-                  className="input"
-                />
-              </Field>
-              <Field label={`${t("RealDebrid API key")}${settings.hasRealDebridKey ? ` ${t("(stored)")}` : ""}`}>
-                <input
-                  type="password"
-                  value={realDebrid}
-                  onChange={(event) => setRealDebrid(event.target.value)}
-                  placeholder={settings.hasRealDebridKey ? "unchanged" : "empty"}
-                  className="input"
-                />
-              </Field>
-            </div>
           </Section>
 
           <Section title="Web server">
-            <Check
-              label="Use only from a web browser (no console screen)"
-              checked={settings.headlessMode}
-              onChange={(value) => update("headlessMode", value)}
-            />
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Port">
-                <input
-                  value={String(settings.httpServerPort)}
-                  onChange={(event) => update("httpServerPort", Number(event.target.value.replace(/\D/g, "")) || 0)}
-                  inputMode="numeric"
-                  className="input font-mono"
-                />
-              </Field>
-              <Field label="Session timeout (minutes)">
-                <input
-                  value={String(settings.webSessionTimeout)}
-                  onChange={(event) => update("webSessionTimeout", Number(event.target.value.replace(/\D/g, "")) || 0)}
-                  inputMode="numeric"
-                  className="input font-mono"
-                />
-              </Field>
-              <Field label={`${t("Web UI password")}${settings.hasWebPassword ? ` ${t("(stored)")}` : ""}`}>
-                <input
-                  type="password"
-                  value={webPassword}
-                  onChange={(event) => setWebPassword(event.target.value)}
-                  placeholder={settings.hasWebPassword ? "Leave blank to keep" : "No password set"}
-                  className="input"
-                />
-              </Field>
-              <Field label="Compressed files folder">
-                <input
-                  value={settings.compressedFilePath}
-                  onChange={(event) => update("compressedFilePath", event.target.value)}
-                  className="input font-mono"
-                />
-              </Field>
-            </div>
+            <Field label="Compressed files folder">
+              <input
+                value={settings.compressedFilePath}
+                onChange={(event) => update("compressedFilePath", event.target.value)}
+                className="input font-mono"
+              />
+            </Field>
+            <Field label={`${t("Web UI password")}${settings.hasWebPassword ? ` ${t("(stored)")}` : ""}`}>
+              <input
+                type="password"
+                value={webPassword}
+                onChange={(event) => setWebPassword(event.target.value)}
+                placeholder={settings.hasWebPassword ? "Leave blank to keep" : "No password set"}
+                className="input"
+              />
+            </Field>
             {settings.hasWebPassword ? (
               <Check
                 label="Remove the web UI password"

@@ -155,6 +155,16 @@ npdrm: $(BUILD)
 	@$(SELF_NPDRM) $(SCETOOL_FLAGS) --np-content-id=$(CONTENTID) --encrypt $(BUILDDIR)/$(basename $(notdir $(OUTPUT))).elf $(BUILDDIR)/../EBOOT.BIN
 
 #---------------------------------------------------------------------------------
+# Deploy the current build to a console over FTP: regenerate EBOOT.BIN from the
+# freshly built ELF (so code changes are always reflected), then upload it plus
+# pkgfiles/USRDIR to the app's USRDIR. See upload.sh for the FTP host/path.
+upload: $(BUILD)
+	@echo uploading to console ...
+	@mkdir -p $(BUILDDIR)/pkg/USRDIR
+	@$(SELF_NPDRM) $(BUILDDIR)/$(basename $(notdir $(OUTPUT))).elf $(BUILDDIR)/pkg/USRDIR/EBOOT.BIN $(CONTENTID)
+	@./upload.sh
+
+#---------------------------------------------------------------------------------
 
 else
 

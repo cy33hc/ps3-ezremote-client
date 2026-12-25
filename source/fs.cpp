@@ -1,6 +1,7 @@
 #include "fs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 #include <vector>
 #include <sys/stat.h>
+#include "config.h"
 #include "util.h"
 #include "lang.h"
 #include "windows.h"
@@ -22,6 +24,23 @@ namespace FS
     int hasEndSlash(const char *path)
     {
         return path[strlen(path) - 1] == '/';
+    }
+
+    std::string CreateTempFile(const std::string &prefix)
+    {
+        // Process-wide counter so concurrent staging files never collide; the
+        // counter restarts with the process, and a stale file from an earlier
+        // run is simply truncated by Create.
+        static std::atomic<unsigned long> counter{0};
+
+        const unsigned long seq = ++counter;
+        const std::string path = std::string(DATA_PATH) + "/" + prefix + "_" + std::to_string(seq);
+
+        const int fd = Create(path);
+        if (fd < 0)
+            return std::string();
+        Close(fd);
+        return path;
     }
 
     void MkDirs(const std::string &ppath, bool prev)

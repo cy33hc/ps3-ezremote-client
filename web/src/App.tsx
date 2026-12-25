@@ -60,8 +60,6 @@ interface ConfirmState {
   onConfirm: () => void;
 }
 
-type UrlMode = "install" | "download";
-
 function sortEntries(entries: DirEntry[], filter: string, sort: Sort): DirEntry[] {
   const needle = filter.trim().toLowerCase();
   const filtered = needle ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)) : entries.slice();
@@ -99,15 +97,11 @@ export default function App() {
   const [remoteEnabled, setRemoteEnabled] = useState(true);
   const [remoteClipboard, setRemoteClipboard] = useState<{ mode: "copy" | "cut"; items: string[] } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [bgOpen, setBgOpen] = useState(false);
   const [activityList, setActivityList] = useState<api.Activity[]>([]);
-  const [showActivityDialog, setShowActivityDialog] = useState(true);
   const [, refreshTranslations] = useReducer((value: number) => value + 1, 0);
-  const lastActivityIdRef = useRef(0);
   const loadPreferences = useCallback(async () => {
     try {
       const loaded = await api.getSettings();
-      setShowActivityDialog(loaded.showActivityDialog);
       loadLanguage(loaded.language);
       // Translations are module state; re-render the tree once they are in.
       refreshTranslations();
@@ -117,7 +111,7 @@ export default function App() {
   }, []);
 
   const [activityOpen, setActivityOpen] = useState(false);
-  const [exitDialog, setExitDialog] = useState<"stop" | "restart" | null>(null);
+  const [exitDialog, setExitDialog] = useState(false);
   const [remotePkgView, setRemotePkgView] = useState<DirEntry | null>(null);
   const [auth, setAuth] = useState<api.AuthStatus | null>(null);
   // Touch devices use long-press for the context menu; a draggable row
@@ -156,13 +150,7 @@ export default function App() {
     if (!auth) return;
     return observeTranslations();
   }, [auth, refreshTranslations]);
-  const [bgList, setBgList] = useState<api.BgDownload[]>([]);
-  const [ezremoteVersion, setEzremoteVersion] = useState<string | null>(null);
-  const [ezMenu, setEzMenu] = useState<{ x: number; y: number } | null>(null);
   const [powerMenu, setPowerMenu] = useState<{ x: number; y: number } | null>(null);
-  const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
-  const knownBg = useRef<Set<string> | null>(null);
-  const noticeTimer = useRef<number | null>(null);
   const [localAsk, setLocalAsk] = useState<{ name: string; index: number; total: number } | null>(null);
   const localAnswer = useRef<((choice: "skip" | "overwrite" | "always") => void) | null>(null);
   const [conflict, setConflict] = useState<{
@@ -172,14 +160,12 @@ export default function App() {
     index: number;
     skipped: string[];
   } | null>(null);
-  const activeBg = bgList.filter((item) => item.state !== 3 && item.state !== 4).length;
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [clipboard, setClipboard] = useState<{ mode: "copy" | "cut"; items: string[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [promptState, setPromptState] = useState<PromptState | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
-  const [urlMode, setUrlMode] = useState<UrlMode | null>(null);
-  const [urlPrefill, setUrlPrefill] = useState("");
+  const [urlOpen, setUrlOpen] = useState(false);
   const [serversOpen, setServersOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editor, setEditor] = useState<{ path: string; name: string; remote: boolean } | null>(null);
@@ -272,84 +258,38 @@ export default function App() {
     return () => window.removeEventListener("ezremote:unauthorized", onUnauthorized);
   }, []);
 
-  // Background downloads live in the ezRemote server; poll while the panel is
-  // open, and slowly otherwise so the header badge stays current.
+  // Poll the console language and the activities list; the language probe
+  // applies a change made on the console without a reload.
   useEffect(() => {
     if (!authed) return;
     let cancelled = false;
     const load = async () => {
-      // The status button follows /version alone.
       try {
-        const status = await api.ezremoteStatus();
-        if (!cancelled) {
-          setEzremoteVersion(status.version);
-
-          // The same poll carries the language, so a change made on the
-          // console is applied without a reload.
-          if (status.language && status.language !== getLanguage()) {
-            loadLanguage(status.language);
-            refreshTranslations();
-          }
+        const lang = await api.currentLanguage();
+        if (!cancelled && lang && lang !== getLanguage()) {
+          loadLanguage(lang);
+          refreshTranslations();
         }
       } catch {
-        if (!cancelled) setEzremoteVersion("");
+        // Best-effort probe; the next poll retries.
       }
 
       // Background workers (copy/move/delete/compress/…) report separately.
       try {
         const running = await api.activities();
-        if (!cancelled) {
-          setActivityList(running);
-          const newest = running[running.length - 1];
-          if (newest && newest.id !== lastActivityIdRef.current) {
-            // Seed the baseline on first poll: existing history is not news.
-            const firstPoll = lastActivityIdRef.current === 0;
-            lastActivityIdRef.current = newest.id;
-
-            // Native-initiated work is surfaced on the console only.
-            if (!firstPoll && showActivityDialog && newest.origin !== 0) setActivityOpen(true);
-          }
-        }
+        if (!cancelled) setActivityList(running);
       } catch {
         // Nothing to show.
-      }
-
-      // The queue listing is independent of the status probe.
-      try {
-        const list = await api.bgDownloads();
-        if (cancelled) return;
-        setBgList(list);
-
-        // A restart reports an empty queue; ignoring it keeps the baseline so
-        // the repopulated list is not mistaken for newly queued files.
-        if (list.length === 0) return;
-
-        const paths = new Set(list.map((item) => item.path));
-        if (knownBg.current === null) {
-          knownBg.current = paths;
-        } else {
-          const added = list.filter((item) => !knownBg.current!.has(item.path));
-          knownBg.current = paths;
-
-          if (added.length > 0) {
-            const name = added[0].path.substring(added[0].path.lastIndexOf("/") + 1);
-            setQueuedNotice(added.length === 1 ? `${name} queued` : `${added.length} files queued`);
-            if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
-            noticeTimer.current = window.setTimeout(() => setQueuedNotice(null), 6000);
-          }
-        }
-      } catch {
-        // Keep the last known list.
       }
     };
 
     void load();
-    const timer = window.setInterval(load, activityOpen ? 1000 : bgOpen ? 1500 : 3000);
+    const timer = window.setInterval(load, activityOpen ? 1000 : 3000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [bgOpen, activityOpen, authed, showActivityDialog]);
+  }, [activityOpen, authed]);
 
   // Connect the remote pane once a profile is known (and only once per failure).
   useEffect(() => {
@@ -789,7 +729,7 @@ export default function App() {
   };
 
   const uploadFiles = async (files: FileList) => {
-    const chunkSize = 4 * 1024 * 1024;
+    const chunkSize = 1 * 1024 * 1024;
     // Extra attempts per chunk, mirroring the active site's transferRetries
     // setting, which is stored per server.
     let maxRetries = 3;
@@ -993,23 +933,6 @@ export default function App() {
 
 
 
-  const executeRestart = () => {
-    void (async () => {
-      try {
-        await fetch("/stop");
-      } catch {
-        // Expected: the listener is torn down mid-response.
-      }
-
-      // The launcher lives on the ezRemote server; it relaunches the client and
-      // redirects back to its web UI.
-      const host = window.location.hostname;
-      window.setTimeout(() => {
-        window.location.href = `http://${host}:6701/start_client`;
-      }, 2500);
-    })();
-  };
-
   const executeStop = () => {
     void (async () => {
       try {
@@ -1187,13 +1110,11 @@ export default function App() {
         items.push({ label: "Open", icon: "folder", onSelect: () => setPath(joinPath(path, entry.name)) });
         items.push({ label: "Install package", icon: "install", onSelect: installSelection });
         items.push({ label: "Upload to PS4", icon: "upload", onSelect: () => uploadRef.current?.click() });
-        items.push({ label: "Install from URL", icon: "link", onSelect: () => { setUrlPrefill(""); setUrlMode("install"); } });
-        items.push({ label: "Download from URL", icon: "link", onSelect: () => { setUrlPrefill(""); setUrlMode("download"); } });
+        items.push({ label: "Download from URL", icon: "link", onSelect: () => setUrlOpen(true) });
       } else {
         items.push({ label: "Download from PS4", icon: "download", onSelect: downloadSelection });
         items.push({ label: "Upload to PS4", icon: "upload", onSelect: () => uploadRef.current?.click() });
-        items.push({ label: "Install from URL", icon: "link", onSelect: () => { setUrlPrefill(""); setUrlMode("install"); } });
-        items.push({ label: "Download from URL", icon: "link", onSelect: () => { setUrlPrefill(""); setUrlMode("download"); } });
+        items.push({ label: "Download from URL", icon: "link", onSelect: () => setUrlOpen(true) });
         items.push({ separator: true });
         if (IMAGE_FILE.test(entry.name))
           items.push({ label: "Preview image", icon: "image", onSelect: () => setViewer({ src: api.downloadFileUrl(joinPath(path, entry.name)), name: entry.name }) });
@@ -1228,8 +1149,7 @@ export default function App() {
     items.push({ label: "Refresh", icon: "refresh", onSelect: refresh });
     items.push({ label: "Select all", icon: "selectAll", onSelect: toggleAllLocal });
     items.push({ separator: true });
-    items.push({ label: "Install from URL", icon: "link", onSelect: () => { setUrlPrefill(""); setUrlMode("install"); } });
-    items.push({ label: "Download from URL", icon: "link", onSelect: () => { setUrlPrefill(""); setUrlMode("download"); } });
+    items.push({ label: "Download from URL", icon: "link", onSelect: () => setUrlOpen(true) });
     return items;
   };
 
@@ -1328,12 +1248,6 @@ export default function App() {
             onSelect: () => remoteExtract(entry),
             disabled: !serverInfo || !canRemote(RA.EXTRACT),
           });
-        if (IMAGE_FILE.test(entry.name) && serverInfo)
-          items.push({
-            label: "Preview image",
-            icon: "image",
-            onSelect: () => setViewer({ src: api.remoteDownloadUrl(serverInfo.active, joinPath(remotePath, entry.name)), name: entry.name }),
-          });
       }
       items.push({ separator: true });
       items.push({ label: "Copy to local", icon: "copy", onSelect: remoteToLocal, disabled: !serverInfo || !canRemote(RA.DOWNLOAD) });
@@ -1410,40 +1324,12 @@ export default function App() {
             </div>
           </div>
           <div className="ml-auto flex w-full flex-wrap items-center justify-end gap-1.5 sm:w-auto">
-            <button
-              type="button"
-              onClick={(event) => setEzMenu({ x: event.clientX, y: event.clientY })}
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition hover:brightness-125 active:brightness-110 ${
-                ezremoteVersion === null
-                  ? "border-abyss-600 bg-abyss-800 text-mist-500"
-                  : ezremoteVersion
-                    ? "border-mint-400/25 bg-mint-400/10 text-mint-400"
-                    : "border-rose-400/25 bg-rose-400/10 text-rose-400"
-              }`}
-              title="ezRemote server state"
-            >
-              <span className={`size-1.5 rounded-full ${ezremoteVersion ? "bg-mint-400" : ezremoteVersion === "" ? "bg-rose-400" : "bg-mist-500"}`} />
-              <span className="hidden lg:inline">{ezremoteVersion ? `ezRemote Server v${ezremoteVersion}` : ezremoteVersion === "" ? "ezRemote Server offline" : "ezRemote Server …"}</span>
-              <Icon name="chevronRight" size={13} className="rotate-90 opacity-70" />
-            </button>
-            {queuedNotice ? (
-              <span className="max-w-[18rem] truncate rounded-full border border-accent-500/40 bg-accent-500/10 px-2.5 py-1 text-xs font-medium text-accent-200" title={queuedNotice}>
-                {queuedNotice}
-              </span>
-            ) : null}
             <HeaderButton
               icon="activity"
               label="Activity"
               onClick={() => setActivityOpen(true)}
               badge={activityList.filter((item) => item.state === 0).length}
               busy={activityList.some((item) => item.state === 0)}
-            />
-            <HeaderButton
-              icon="download"
-              label="Downloads"
-              onClick={() => setBgOpen(true)}
-              badge={activeBg}
-              busy={bgList.some((item) => item.state === 1 || item.state === 2)}
             />
             <HeaderButton icon="settings" label="Settings" onClick={() => setSettingsOpen(true)} />
             <HeaderButton
@@ -1599,39 +1485,24 @@ export default function App() {
 
       {promptState ? <PromptDialog state={promptState} onClose={() => setPromptState(null)} /> : null}
       {confirmState ? <ConfirmDialog state={confirmState} onClose={() => setConfirmState(null)} /> : null}
-      {urlMode ? (
+      {urlOpen ? (
         <UrlDialog
-          mode={urlMode}
-          initialUrl={urlPrefill}
           defaultDest={path}
-          onClose={() => setUrlMode(null)}
+          onClose={() => setUrlOpen(false)}
           onSubmit={(values) => {
             // Fire and forget: the work runs as an activity, so the dialog can
             // close as soon as it is submitted.
-            if (urlMode === "install") {
-              void run("Installing…", async () => {
-                await api.installFromUrl({
-                  url: values.url,
-                  use_alldebrid: values.alldebrid,
-                  use_realdebrid: values.realdebrid,
-                  use_disk_cache: values.diskCache,
-                  enable_rpi: values.rpi,
-                });
-                notify("Install queued", "success");
+            void run("Downloading…", async () => {
+              await api.downloadFromUrl({
+                url: values.url,
+                dest: values.dest,
+                use_alldebrid: values.alldebrid,
+                use_realdebrid: values.realdebrid,
+                retries: values.retries,
+                num_of_threads: values.numOfThreads,
               });
-            } else {
-              void run("Downloading…", async () => {
-                await api.downloadFromUrl({
-                  url: values.url,
-                  dest: values.dest,
-                  use_alldebrid: values.alldebrid,
-                  use_realdebrid: values.realdebrid,
-                  retries: values.retries,
-                  num_of_threads: values.numOfThreads,
-                });
-                notify("Download queued", "success");
-              });
-            }
+              notify("Download queued", "success");
+            });
             return Promise.resolve();
           }}
         />
@@ -1678,61 +1549,12 @@ export default function App() {
               type="button"
               onClick={() => {
                 setPowerMenu(null);
-                setExitDialog("restart");
-              }}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-mist-300 hover:bg-white/5 hover:text-mist-100"
-            >
-              <Icon name="refresh" size={14} />
-              Restart ezRemote Client
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPowerMenu(null);
-                setExitDialog("stop");
+                setExitDialog(true);
               }}
               className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-rose-400 hover:bg-rose-400/10"
             >
               <Icon name="power" size={14} />
               Stop ezRemote Client
-            </button>
-          </div>
-        </>
-      ) : null}
-      {ezMenu ? (
-        <>
-          <div className="fixed inset-0 z-40" onMouseDown={() => setEzMenu(null)} />
-          <div
-            className="fixed z-50 w-56 rounded-xl border border-abyss-600 bg-abyss-900/95 p-1 shadow-2xl backdrop-blur"
-            style={{ left: Math.max(8, ezMenu.x - 190), top: ezMenu.y + 10 }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setEzMenu(null);
-                void api
-                  .ezremoteRestart()
-                  .then(() => notify("Restarting the ezRemote server", "info"))
-                  .catch((error: unknown) => notify(error instanceof Error ? error.message : "Restart failed", "error"));
-              }}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-mist-300 hover:bg-white/5 hover:text-mist-100"
-            >
-              <Icon name="refresh" size={14} />
-              Restart ezRemote server
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEzMenu(null);
-                void api
-                  .ezremoteStop()
-                  .then(() => notify("ezRemote server stopped", "info"))
-                  .catch((error: unknown) => notify(error instanceof Error ? error.message : "Stop failed", "error"));
-              }}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-rose-400 hover:bg-rose-400/10"
-            >
-              <Icon name="close" size={14} />
-              Stop ezRemote server
             </button>
           </div>
         </>
@@ -1765,14 +1587,11 @@ export default function App() {
       ) : null}
       {exitDialog ? (
         <ExitConfirmDialog
-          mode={exitDialog}
           running={activityList.filter((item) => item.state === 0)}
-          onCancel={() => setExitDialog(null)}
+          onCancel={() => setExitDialog(false)}
           onConfirm={() => {
-            const mode = exitDialog;
-            setExitDialog(null);
-            if (mode === "stop") executeStop();
-            else executeRestart();
+            setExitDialog(false);
+            executeStop();
           }}
         />
       ) : null}
@@ -1787,23 +1606,6 @@ export default function App() {
             installRemotePackages([target]);
           }}
           onClose={() => setRemotePkgView(null)}
-        />
-      ) : null}
-      {bgOpen ? (
-        <BackgroundDownloadsDialog
-          downloads={bgList}
-          onClose={() => setBgOpen(false)}
-          onClear={() =>
-            void (async () => {
-              try {
-                await api.clearBgDownloads();
-                setBgList(await api.bgDownloads());
-                notify("Download history cleared", "success");
-              } catch (error) {
-                notify(error instanceof Error ? error.message : "Could not clear history", "error");
-              }
-            })()
-          }
         />
       ) : null}
       {conflict ? (
@@ -2092,22 +1894,18 @@ function Panel({
 }
 
 function ExitConfirmDialog({
-  mode,
   running,
   onCancel,
   onConfirm,
 }: {
-  mode: "stop" | "restart";
   running: api.Activity[];
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const stopping = mode === "stop";
-
   return (
     <Modal
-      title={stopping ? "Stop ezRemote Client" : "Restart ezRemote Client"}
-      subtitle={stopping ? "The web UI will disconnect and any transfer stops." : "The client restarts and this page reopens once it is back."}
+      title="Stop ezRemote Client"
+      subtitle="The web UI will disconnect and any transfer stops."
       width="max-w-xl"
       onClose={onCancel}
       footer={
@@ -2118,11 +1916,9 @@ function ExitConfirmDialog({
           <button
             type="button"
             onClick={onConfirm}
-            className={`rounded-lg px-3 py-1.5 text-sm font-semibold text-white transition ${
-              stopping || running.length > 0 ? "bg-rose-500 hover:bg-rose-400" : "bg-accent-500 hover:bg-accent-600"
-            }`}
+            className="rounded-lg bg-rose-500 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-rose-400"
           >
-            {stopping ? "Stop client" : "Restart client"}
+            Stop client
           </button>
         </>
       }
@@ -2266,78 +2062,6 @@ function ActivitiesDialog({
               ) : null}
             </li>
           ))}
-        </ul>
-      )}
-    </Modal>
-  );
-}
-
-function BackgroundDownloadsDialog({
-  downloads,
-  onClose,
-  onClear,
-}: {
-  downloads: api.BgDownload[];
-  onClose: () => void;
-  onClear: () => void;
-}) {
-  const labels = ["Pending", "Downloading", "Resumed", "Failed", "Success"];
-
-  return (
-    <Modal
-      title="Background downloads"
-      subtitle={downloads.length > 0 ? `${downloads.length} item${downloads.length > 1 ? "s" : ""}` : undefined}
-      width="max-w-3xl"
-      panelClassName="min-h-[20rem] sm:min-h-0 [@media(max-height:520px)]:min-h-[30rem]"
-      onClose={onClose}
-      footer={
-        <>
-          <button
-            type="button"
-            onClick={onClear}
-            className="mr-auto rounded-lg border border-white/10 px-3 py-1.5 text-sm font-medium text-mist-200 transition hover:bg-white/5"
-          >
-            Clear history
-          </button>
-          <button type="button" onClick={onClose} className="rounded-lg bg-accent-500 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-accent-600">
-            Close
-          </button>
-        </>
-      }
-    >
-      {downloads.length === 0 ? (
-        <p className="py-6 text-center text-sm text-mist-500">No background downloads.</p>
-      ) : (
-        <ul className="max-h-[60vh] space-y-3 overflow-y-auto [@media(max-height:520px)]:max-h-none">
-          {downloads.map((item, index) => {
-            const pct = item.size > 0 ? Math.min(100, Math.round((item.loaded / item.size) * 100)) : 0;
-            const failed = item.state === 3;
-            const done = item.state === 4;
-            return (
-              <li key={`${item.path}-${index}`} className="rounded-lg border border-abyss-600 bg-abyss-800 p-3">
-                <div className="flex items-center gap-3">
-                  <span className="min-w-0 flex-1 break-all font-mono text-sm text-mist-100">
-                    {item.path.substring(item.path.lastIndexOf("/") + 1)}
-                  </span>
-                  <span className={`shrink-0 text-xs ${failed ? "text-rose-400" : done ? "text-mint-400" : "text-mist-500"}`}>
-                    {labels[item.state] ?? "Unknown"}
-                  </span>
-                </div>
-                <div className="mt-2 flex items-center gap-3">
-                  <span className="h-2.5 min-w-0 flex-1 overflow-hidden rounded-full bg-abyss-700">
-                    <span
-                      className={`block h-full rounded-full ${failed ? "bg-rose-400" : done ? "bg-mint-400" : "bg-accent-500"}`}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </span>
-                  <span className="shrink-0 font-mono text-xs text-mist-300">
-                    {pct}% · {formatSize(String(item.loaded))}
-                    {item.size > 0 ? ` / ${formatSize(String(item.size))}` : ""}
-                  </span>
-                </div>
-              </li>
-            );
-          })}
         </ul>
       )}
     </Modal>
@@ -2708,8 +2432,6 @@ interface UrlValues {
   dest: string;
   alldebrid: boolean;
   realdebrid: boolean;
-  diskCache: boolean;
-  rpi: boolean;
   /** Extra attempts after the first; undefined uses the server's default. */
   retries?: number;
   /** Number of parallel worker threads; undefined uses the server's default. */
@@ -2758,61 +2480,46 @@ const URL_OPTIONS_KEY = "ezremote.urlOptions";
 
 type DebridChoice = "none" | "alldebrid" | "realdebrid";
 
-function loadUrlOptions(): { debrid: DebridChoice; rpi: boolean; diskCache: boolean } {
+function loadUrlOptions(): { debrid: DebridChoice } {
   try {
     const raw = window.localStorage.getItem(URL_OPTIONS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<{
         alldebrid: boolean;
         realdebrid: boolean;
-        rpi: boolean;
-        diskCache: boolean;
       }>;
       const debrid: DebridChoice =
         parsed.alldebrid === true ? "alldebrid" : parsed.realdebrid === true ? "realdebrid" : "none";
-      const rpi = parsed.rpi === true;
-      // The disk cache is only meaningful with RPI, so a stale pair cannot
-      // bring it back on its own.
-      return { debrid, rpi, diskCache: rpi && parsed.diskCache === true };
+      return { debrid };
     }
   } catch {
     // Ignore unreadable or malformed values.
   }
 
-  // Nothing stored yet: the console keeps these separately from any site, in
-  // install_pkg_url, where RPI starts on and everything else off. A site's
-  // own RPI / disk-cache switches only affect installing from that site.
-  return { debrid: "none", rpi: true, diskCache: false };
+  return { debrid: "none" };
 }
 
 function UrlDialog({
-  mode,
-  initialUrl,
   defaultDest,
   onClose,
   onSubmit,
 }: {
-  mode: UrlMode;
-  initialUrl: string;
   defaultDest: string;
   onClose: () => void;
   onSubmit: (values: UrlValues) => Promise<void>;
 }) {
-  const [url, setUrl] = useState(initialUrl);
+  const [url, setUrl] = useState("");
   const [dest, setDest] = useState(defaultDest);
-  const [fileName, setFileName] = useState(() => urlFileName(initialUrl));
+  const [fileName, setFileName] = useState(() => urlFileName(""));
   const [fileNameEdited, setFileNameEdited] = useState(false);
   // Only one file host can be used at a time; "none" keeps it a plain link.
   const [debrid, setDebrid] = useState<DebridChoice>(() => loadUrlOptions().debrid);
-  const [rpi, setRpi] = useState(() => loadUrlOptions().rpi);
-  const [diskCache, setDiskCache] = useState(() => loadUrlOptions().diskCache);
   // Download-only transfer settings; empty max retries means "use the
   // server's default". Threads defaults to 2 and is capped at 6.
   const [maxRetries, setMaxRetries] = useState("");
   const [numThreads, setNumThreads] = useState("2");
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const isInstall = mode === "install";
 
   // Keep the suggested name in step with the URL until the user edits it.
   useEffect(() => {
@@ -2826,36 +2533,31 @@ function UrlDialog({
         JSON.stringify({
           alldebrid: debrid === "alldebrid",
           realdebrid: debrid === "realdebrid",
-          rpi,
-          diskCache,
         }),
       );
     } catch {
       // Storage can be unavailable in private modes.
     }
-  }, [debrid, rpi, diskCache]);
+  }, [debrid]);
 
-  const canSubmit = Boolean(url.trim()) && (isInstall || Boolean(fileName.trim()));
+  const canSubmit = Boolean(url.trim()) && Boolean(fileName.trim());
 
   const submit = async () => {
     if (!canSubmit || working) return;
     setWorking(true);
     setError(null);
     try {
-      let target = dest.trim();
-      if (!isInstall) {
-        const folder = dest.trim() || defaultDest;
-        let name = fileName.trim();
-        try {
-          // Rename rather than overwrite when the folder already has the name.
-          const listing = await api.list(folder);
-          const taken = new Set(listing.map((entry) => entry.name.toLowerCase()));
-          if (taken.has(name.toLowerCase())) name = uniqueCopyName(name, taken);
-        } catch {
-          // Folder may not exist yet; nothing to collide with.
-        }
-        target = joinPath(folder, name);
+      const folder = dest.trim() || defaultDest;
+      let name = fileName.trim();
+      try {
+        // Rename rather than overwrite when the folder already has the name.
+        const listing = await api.list(folder);
+        const taken = new Set(listing.map((entry) => entry.name.toLowerCase()));
+        if (taken.has(name.toLowerCase())) name = uniqueCopyName(name, taken);
+      } catch {
+        // Folder may not exist yet; nothing to collide with.
       }
+      const target = joinPath(folder, name);
 
       // The Threads field caps at 6; clamp typed values to match.
       const threads = optionalNumber(numThreads);
@@ -2865,8 +2567,6 @@ function UrlDialog({
         dest: target,
         alldebrid: debrid === "alldebrid",
         realdebrid: debrid === "realdebrid",
-        diskCache,
-        rpi,
         retries: optionalNumber(maxRetries),
         numOfThreads: threads === undefined ? undefined : Math.min(6, Math.max(1, threads)),
       });
@@ -2880,8 +2580,8 @@ function UrlDialog({
 
   return (
     <Modal
-      title={isInstall ? "Install from URL" : "Download from URL"}
-      subtitle={isInstall ? "Queue a package hosted on a direct link or file host" : "Download a file to the current folder"}
+      title="Download from URL"
+      subtitle="Download a file to the current folder"
       onClose={onClose}
       footer={
         <>
@@ -2894,7 +2594,7 @@ function UrlDialog({
             disabled={!canSubmit || working}
             className="rounded-lg bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-600 disabled:opacity-40"
           >
-            {working ? "Working…" : isInstall ? "Install" : "Download"}
+            {working ? "Working…" : "Download"}
           </button>
         </>
       }
@@ -2904,54 +2604,50 @@ function UrlDialog({
           <label className="block text-xs font-medium text-mist-500">URL</label>
           <input autoFocus value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://…" className="input mt-1.5" />
         </div>
-        {!isInstall ? (
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-medium text-mist-500">Destination folder</label>
-              <input value={dest} onChange={(event) => setDest(event.target.value)} className="input mt-1.5 font-mono text-xs" />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-mist-500">File name</label>
-              <input
-                value={fileName}
-                onChange={(event) => {
-                  setFileName(event.target.value);
-                  setFileNameEdited(true);
-                }}
-                className="input mt-1.5 font-mono text-xs"
-              />
-            </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label className="block text-xs font-medium text-mist-500">Destination folder</label>
+            <input value={dest} onChange={(event) => setDest(event.target.value)} className="input mt-1.5 font-mono text-xs" />
           </div>
-        ) : null}
-        {!isInstall ? (
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-medium text-mist-500">Max retries</label>
-              <input
-                type="number"
-                min={0}
-                max={20}
-                value={maxRetries}
-                onChange={(event) => setMaxRetries(event.target.value)}
-                placeholder="Server default"
-                className="input mt-1.5"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-mist-500">Threads</label>
-              <input
-                type="number"
-                min={1}
-                max={6}
-                value={numThreads}
-                onChange={(event) => setNumThreads(event.target.value)}
-                placeholder="Server default"
-                className="input mt-1.5"
-              />
-              <p className="mt-1 text-[11px] text-mist-500">Reduce the threads if downloads fail</p>
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-mist-500">File name</label>
+            <input
+              value={fileName}
+              onChange={(event) => {
+                setFileName(event.target.value);
+                setFileNameEdited(true);
+              }}
+              className="input mt-1.5 font-mono text-xs"
+            />
           </div>
-        ) : null}
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label className="block text-xs font-medium text-mist-500">Max retries</label>
+            <input
+              type="number"
+              min={0}
+              max={20}
+              value={maxRetries}
+              onChange={(event) => setMaxRetries(event.target.value)}
+              placeholder="Server default"
+              className="input mt-1.5"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-mist-500">Threads</label>
+            <input
+              type="number"
+              min={1}
+              max={6}
+              value={numThreads}
+              onChange={(event) => setNumThreads(event.target.value)}
+              placeholder="Server default"
+              className="input mt-1.5"
+            />
+            <p className="mt-1 text-[11px] text-mist-500">Reduce the threads if downloads fail</p>
+          </div>
+        </div>
         <div className="flex flex-wrap gap-x-4 gap-y-2 pt-1">
           {/* One host at a time; clicking the active one clears it. */}
           <Radio
@@ -2964,21 +2660,6 @@ function UrlDialog({
             checked={debrid === "realdebrid"}
             onSelect={() => setDebrid(debrid === "realdebrid" ? "none" : "realdebrid")}
           />
-          {isInstall ? (
-            <Checkbox
-              label="RPI"
-              checked={rpi}
-              onChange={(value) => {
-                setRpi(value);
-                // Disk cache only applies to the streaming path RPI selects.
-                if (!value) setDiskCache(false);
-              }}
-            />
-          ) : null}
-          {isInstall ? (
-            // Only meaningful with RPI: the streaming path is chosen there.
-            <Checkbox label="Disk cache" checked={diskCache} onChange={setDiskCache} disabled={!rpi} />
-          ) : null}
         </div>
         {error ? (
           <p className="flex items-start gap-2 rounded-lg border border-rose-400/30 bg-rose-400/10 px-3 py-2 text-xs text-rose-400">
@@ -3001,35 +2682,6 @@ function Radio({ label, checked, onSelect }: { label: string; checked: boolean; 
         onClick={onSelect}
         onChange={() => {}}
         className="size-3.5 accent-accent-500"
-      />
-      {label}
-    </label>
-  );
-}
-
-function Checkbox({
-  label,
-  checked,
-  onChange,
-  disabled = false,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (value: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <label
-      className={`flex items-center gap-2 text-xs ${
-        disabled ? "cursor-default text-mist-500/60" : "cursor-pointer text-mist-300"
-      }`}
-    >
-      <input
-        type="checkbox"
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-        className="size-3.5 accent-accent-500 disabled:opacity-40"
       />
       {label}
     </label>

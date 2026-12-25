@@ -1913,6 +1913,33 @@ namespace Actions
         return INSTALLER::InstallLocalPkg(local_file, header);
     }
 
+    // Client-parameterized twin for the web server (the native version above
+    // reads RemotePool::CurrentClient() and drives the activity globals).
+    int InstallPkgByDownload(RemoteClient *client, const std::string &path, PKGHeader *header)
+    {
+        if (client == nullptr)
+            return 0;
+
+        char local_file[2000];
+        snprintf(local_file, sizeof(local_file), "%s/%llu.pkg", temp_folder,
+                 (unsigned long long)Util::GetTick());
+
+        if (client->Get(local_file, path) == 0)
+        {
+            FS::Rm(local_file);
+            return 0;
+        }
+
+        // rap/rif live next to the package on the remote site.
+        std::string pkg_folder = path.substr(0, path.find_last_of("/"));
+        INSTALLER::DownloadRapOrRif(client, pkg_folder, header);
+
+        int ret = INSTALLER::InstallLocalPkg(local_file, header);
+        if (ret == 0)
+            FS::Rm(local_file);
+        return ret;
+    }
+
     void *InstallRemotePkgsThread(void *argp)
     {
         ThreadClient thread_client;
@@ -2942,6 +2969,122 @@ namespace Actions
         FS::Rm(local_tmp);
         RefreshRemoteFiles(false);
         sprintf(remote_file_to_select, "%s", temp_file.c_str());
+    }
+
+    // ---------- client-parameterized remote tree helpers (web server) ----------
+    // The native equivalents above read RemotePool::CurrentClient() and the
+    // activity/status globals, which HTTP worker threads must not touch; the
+    // helpers here take the client explicitly and only use it.
+
+    // Depth cap for remote tree walks (a symlink loop would otherwise recurse
+    // until the stack dies), same as the local CopyTree/MoveTree.
+    static const int kMaxRemoteTreeDepth = 64;
+
+    static std::string RemoteChildPath(const std::string &folder, const std::string &name)
+    {
+        std::string path = folder;
+        if (!path.empty() && path[path.size() - 1] != '/')
+            path += "/";
+        return path + name;
+    }
+
+    static bool IsSelfOrParentEntry(const std::string &name)
+    {
+        return strcmp(name.c_str(), ".") == 0 || strcmp(name.c_str(), "..") == 0;
+    }
+
+    bool DeleteRemoteTree(RemoteClient *client, const std::string &path, int depth)
+    {
+        if (client == nullptr || depth > kMaxRemoteTreeDepth)
+            return false;
+
+        // The walk happens here instead of the client's own Rmdir(path, true):
+        // those implementations write to the native activity/status globals.
+        std::vector<DirEntry> entries = client->ListDir(path);
+        for (size_t i = 0; i < entries.size(); i++)
+        {
+            const DirEntry &entry = entries[i];
+            if (IsSelfOrParentEntry(entry.name))
+                continue;
+
+            if (entry.isDir)
+            {
+                if (!DeleteRemoteTree(client, entry.path, depth + 1))
+                    return false;
+            }
+            else if (!client->Delete(entry.path))
+            {
+                return false;
+            }
+        }
+
+        // recursive=true on purpose: the clients' Rmdir(path, false) walk
+        // DELEs the ".." entry — whose path points at the folder itself —
+        // and fails on it. The walk above has already emptied the folder, so
+        // the recursive branch just skips ".." and removes it.
+        return client->Rmdir(path, true) != 0;
+    }
+
+    bool CopyRemoteTree(RemoteClient *client, const std::string &src, const std::string &dest, bool is_dir, int depth)
+    {
+        if (client == nullptr || depth > kMaxRemoteTreeDepth)
+            return false;
+
+        if (!is_dir)
+        {
+            // Only WebDAV has a server-side Copy, so every other writable
+            // client streams the file through a local staging file.
+            const std::string stage = FS::CreateTempFile("web_remote");
+            if (stage.empty())
+                return false;
+
+            const bool ok = client->Get(stage, src) != 0 && client->Put(stage, dest) != 0;
+            FS::Rm(stage);
+            return ok;
+        }
+
+        if (!client->Mkdir(dest))
+            return false;
+
+        std::vector<DirEntry> entries = client->ListDir(src);
+        for (size_t i = 0; i < entries.size(); i++)
+        {
+            const DirEntry &entry = entries[i];
+            if (IsSelfOrParentEntry(entry.name))
+                continue;
+
+            if (!CopyRemoteTree(client, entry.path, RemoteChildPath(dest, entry.name), entry.isDir, depth + 1))
+                return false;
+        }
+        return true;
+    }
+
+    bool CopyLocalToRemoteTree(RemoteClient *client, const std::string &src, const std::string &dest, bool is_dir, int depth)
+    {
+        if (client == nullptr || depth > kMaxRemoteTreeDepth)
+            return false;
+
+        if (!is_dir)
+            return client->Put(src, dest) != 0;
+
+        if (!client->Mkdir(dest))
+            return false;
+
+        int err = 0;
+        std::vector<DirEntry> entries = FS::ListDir(src, &err);
+        if (err)
+            return false;
+
+        for (size_t i = 0; i < entries.size(); i++)
+        {
+            const DirEntry &entry = entries[i];
+            if (!entry.selectable || IsSelfOrParentEntry(entry.name))
+                continue;
+
+            if (!CopyLocalToRemoteTree(client, entry.path, RemoteChildPath(dest, entry.name), entry.isDir, depth + 1))
+                return false;
+        }
+        return true;
     }
 
 }

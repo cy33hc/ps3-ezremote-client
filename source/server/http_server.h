@@ -7,7 +7,7 @@ extern "C" {
 
 extern int http_server_port;
 extern int http_int_server_port;
-extern char compressed_file_path[];
+extern char compressed_file_path[1024];
 
 namespace HttpServer
 {

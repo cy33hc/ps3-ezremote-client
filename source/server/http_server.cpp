@@ -22,6 +22,7 @@ extern "C" {
 #include <algorithm>
 
 #include "actions.h"
+#include "activity.h"
 #include "clients/baseclient.h"
 #include "config.h"
 #include "fs.h"
@@ -727,6 +728,10 @@ namespace
         if (items == nullptr || json_object_get_type(items) != json_type_array)
             return BadRequest(connection, "Required items parameter missing");
 
+        // Web-initiated delete: registered like the native one so both UIs
+        // see it and can cancel it; the RmRecursive walks poll Stopped().
+        Activities::Guard activity(ACTIVITY_DELETE, STR_DELETING, ACTIVITY_WEB);
+
         std::string failed_items;
         const size_t len = json_object_array_length(items);
         for (size_t i = 0; i < len; i++)
@@ -734,10 +739,18 @@ namespace
             const char *item = json_object_get_string(json_object_array_get_idx(items, i));
             if (item == nullptr)
                 continue;
+            Activities::Item(activity.id, item);
             const int ret = FS::RmRecursive(item);
             if (ret <= 0)
                 failed_items += std::string(item) + ",";
         }
+
+        if (Activities::Stopped())
+            Activities::Finish(activity.id, ACTIVITY_CANCELLED);
+        else if (!failed_items.empty())
+            Activities::Finish(activity.id, ACTIVITY_PARTIAL);
+        else
+            Activities::Finish(activity.id, ACTIVITY_DONE);
 
         if (!failed_items.empty())
             return Failed(connection, MHD_HTTP_OK,
@@ -820,6 +833,11 @@ namespace
         const bool overwrite = JsonBool(body, "overwrite");
         const bool probe = JsonBool(body, "probe");
 
+        // Web-initiated copy/move: visible in both UIs and cancellable from
+        // either; the tree walkers poll Activities::Stopped() per file.
+        Activities::Guard activity(is_move ? ACTIVITY_MOVE : ACTIVITY_COPY,
+                                   is_move ? STR_MOVING : STR_COPYING, ACTIVITY_WEB);
+
         std::set<std::string> skip;
         json_object *skip_obj = JsonGet(body, "skip");
         if (skip_obj != nullptr && json_object_get_type(skip_obj) == json_type_array)
@@ -842,6 +860,8 @@ namespace
             const char *item = json_object_get_string(json_object_array_get_idx(items, i));
             if (item == nullptr)
                 continue;
+
+            Activities::Item(activity.id, item);
 
             const std::string name = BaseName(item);
             const bool is_dir = FS::IsFolder(item) == 1;
@@ -874,6 +894,13 @@ namespace
             if (!ok)
                 failed_items += std::string(item) + ",";
         }
+
+        if (Activities::Stopped())
+            Activities::Finish(activity.id, ACTIVITY_CANCELLED);
+        else if (!failed_items.empty())
+            Activities::Finish(activity.id, ACTIVITY_PARTIAL);
+        else
+            Activities::Finish(activity.id, ACTIVITY_DONE);
 
         if (!failed_items.empty())
         {
@@ -985,6 +1012,8 @@ namespace
         uint64_t total = 0;
         int state = 0; // 0 running, 1 done, 2 failed, 3 cancelled
         std::string error;
+        // Tracker id UpdateTransfer also feeds; 0 = not tied to an activity.
+        uint64_t activity_id = 0;
     };
 
     pthread_mutex_t g_transfer_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1029,6 +1058,10 @@ namespace
             it->second.total = total;
             if (!name.empty())
                 it->second.name = name;
+            // The same sample feeds the activity tracker, so both UIs see the
+            // rate and progress of async jobs.
+            if (it->second.activity_id != 0)
+                Activities::Progress(it->second.activity_id, loaded, total);
         }
         pthread_mutex_unlock(&g_transfer_mutex);
     }
@@ -1076,6 +1109,91 @@ namespace
         return ret;
     }
 
+    // ---------- activities (Phase 4): tracker view for the web UI ----------
+    // The native dialog and the browser read the same tracker; the frontend's
+    // Activity interface (web/src/api/client.ts) is the contract reference.
+
+    // GET /__local__/activities — bare JSON array (the UI reads it directly).
+    // json-c 0.11 has no uint64 constructors; int64 covers every realistic
+    // byte count exactly in JS doubles.
+    enum MHD_Result HandleActivities(struct MHD_Connection *connection)
+    {
+        std::vector<Activity> list = Activities::Snapshot();
+        const uint64_t now = Util::GetTick();
+
+        json_object *result = json_object_new_array();
+        for (size_t i = 0; i < list.size(); i++)
+        {
+            json_object *item = json_object_new_object();
+            json_object_object_add(item, "id", json_object_new_int64((int64_t)list[i].id));
+            // Numeric kind/state/origin: stable across languages; each UI maps
+            // them to its own translated labels. The *Name fields stay for
+            // logs and debugging.
+            json_object_object_add(item, "kind", json_object_new_int(list[i].kind));
+            json_object_object_add(item, "kindName", json_object_new_string(Activities::KindName(list[i].kind)));
+            json_object_object_add(item, "state", json_object_new_int(list[i].state));
+            json_object_object_add(item, "stateName", json_object_new_string(Activities::StateName(list[i].state)));
+            json_object_object_add(item, "label", json_object_new_string(list[i].label.c_str()));
+            json_object_object_add(item, "item", json_object_new_string(list[i].item.c_str()));
+            // Transient retry/resume notice for the current item.
+            json_object_object_add(item, "message", json_object_new_string(list[i].message.c_str()));
+            json_object_object_add(item, "done", json_object_new_int64((int64_t)list[i].done));
+            json_object_object_add(item, "total", json_object_new_int64((int64_t)list[i].total));
+            // Smoothed bytes/sec; the web UI renders it as MB/s.
+            json_object_object_add(item, "speed", json_object_new_int64((int64_t)list[i].speed));
+            json_object_object_add(item, "elapsed",
+                                   json_object_new_int64((int64_t)(((list[i].finished > 0 ? list[i].finished : now) -
+                                                                    list[i].started) / 1000000)));
+            json_object_object_add(item, "origin", json_object_new_int(list[i].origin));
+            // False while a phase cannot be interrupted (install hand-off).
+            json_object_object_add(item, "cancellable", json_object_new_boolean(list[i].cancellable));
+            // True once the user asked to stop but the worker has not noticed.
+            json_object_object_add(item, "cancelRequested", json_object_new_boolean(list[i].cancel));
+            // How far the job got, for "cancelled at 3 of 5".
+            json_object_object_add(item, "itemsDone", json_object_new_int((int32_t)list[i].items_done));
+            json_object_object_add(item, "itemsTotal", json_object_new_int((int32_t)list[i].items_total));
+            json_object_object_add(item, "originName", json_object_new_string(Activities::OriginName(list[i].origin)));
+            json_object_array_add(result, item);
+        }
+
+        const char *str = json_object_to_json_string(result);
+        enum MHD_Result ret = SendJson(connection, MHD_HTTP_OK, str);
+        json_object_put(result);
+        return ret;
+    }
+
+    // POST /__local__/activities/cancel — {id}. Workers poll
+    // Activities::Stopped() inside their transfer loops, so cancelling from
+    // the browser stops native threads too, and vice versa.
+    enum MHD_Result HandleActivitiesCancel(struct MHD_Connection *connection, json_object *body)
+    {
+        json_object *jid = JsonGet(body, "id");
+        if (jid == nullptr)
+            return BadRequest(connection, "Required id parameter missing");
+
+        const bool cancelled = Activities::Cancel((uint64_t)json_object_get_int64(jid));
+
+        json_object *result = json_object_new_object();
+        json_object_object_add(result, "success", json_object_new_boolean(cancelled));
+        const char *str = json_object_to_json_string(result);
+        enum MHD_Result ret = SendJson(connection, MHD_HTTP_OK, str);
+        json_object_put(result);
+        return ret;
+    }
+
+    // POST /__local__/activities/clear — drops finished entries.
+    enum MHD_Result HandleActivitiesClear(struct MHD_Connection *connection)
+    {
+        const int removed = Activities::ClearFinished();
+
+        json_object *result = json_object_new_object();
+        json_object_object_add(result, "removed", json_object_new_int(removed));
+        const char *str = json_object_to_json_string(result);
+        enum MHD_Result ret = SendJson(connection, MHD_HTTP_OK, str);
+        json_object_put(result);
+        return ret;
+    }
+
     // ---------- /__local__/ M2: language, settings, sites, favorites (§4.1) ----------
 
     // GET /__local__/lang — the console's current language.
@@ -1090,8 +1208,9 @@ namespace
     }
 
     // GET /__local__/settings — the UI's Settings object. Fields that exist
-    // only on PS4 (debrid, background downloads, headless, activity dialog)
-    // are reported off/zero; PS3 has no equivalent. The web password is real.
+    // only on PS4 (debrid, background downloads, headless) are reported
+    // off/zero; PS3 has no equivalent. The activity dialog preference and the
+    // web password are real.
     enum MHD_Result HandleGetSettings(struct MHD_Connection *connection)
     {
         json_object *result = json_object_new_object();
@@ -1106,7 +1225,7 @@ namespace
         json_object_object_add(result, "showHiddenFiles", json_object_new_boolean(show_hidden_files));
         json_object_object_add(result, "tempFolder", json_object_new_string(temp_folder));
         json_object_object_add(result, "enableBackgroundDownload", json_object_new_boolean(0));
-        json_object_object_add(result, "showActivityDialog", json_object_new_boolean(0));
+        json_object_object_add(result, "showActivityDialog", json_object_new_boolean(show_activity_dialog));
         json_object_object_add(result, "minimumBackgroundFileSize", json_object_new_int64(0));
         // Resume size is stored per site on PS3; report the active site's.
         json_object_object_add(result, "resumeFileSize",
@@ -1132,8 +1251,8 @@ namespace
     }
 
     // POST /__local__/settings — applies the fields PS3 has and persists them.
-    // PS4-only fields (debrid keys, headless, background downloads, activity
-    // dialog, session timeout, server port) are ignored.
+    // PS4-only fields (debrid keys, headless, background downloads, session
+    // timeout, server port) are ignored.
     enum MHD_Result HandleSaveSettings(struct MHD_Connection *connection, json_object *body)
     {
         const char *text = JsonStr(body, "language");
@@ -1150,6 +1269,11 @@ namespace
 
         if (JsonGet(body, "showHiddenFiles") != nullptr)
             show_hidden_files = JsonBool(body, "showHiddenFiles");
+
+        // Persisted by the SaveGlobalConfig call below; the native settings
+        // dialog reads the same global.
+        if (JsonGet(body, "showActivityDialog") != nullptr)
+            show_activity_dialog = JsonBool(body, "showActivityDialog");
 
         json_object *num_obj = JsonGet(body, "resumeFileSize");
         if (num_obj != nullptr)
@@ -1749,9 +1873,19 @@ namespace
             CollectInstallPaths(item, &targets);
         }
 
+        // Web-initiated install. PS3's InstallLocalPkg is fire-and-forget
+        // (PDB creation, no wait loop), so there is no hand-off phase that
+        // would need SetCancellable(false).
+        Activities::Guard activity(ACTIVITY_INSTALL, STR_INSTALLING, ACTIVITY_WEB);
+
         std::string failed_items;
+        size_t installed = 0;
         for (size_t i = 0; i < targets.size(); i++)
         {
+            if (Activities::Stopped())
+                break;
+            Activities::Item(activity.id, targets[i]);
+
             PKGHeader header;
             memset(&header, 0, sizeof(header));
             if (FS::Head(targets[i], &header, sizeof(header)) == 0 ||
@@ -1763,11 +1897,20 @@ namespace
 
             if (INSTALLER::InstallLocalPkg(targets[i], &header) <= 0)
                 failed_items += targets[i] + ",";
+            else
+                installed++;
         }
 
         if (!failed_items.empty())
-            return Failed(connection, MHD_HTTP_OK,
-                          "One or more file(s) failed to install. " + failed_items);
+        {
+            const std::string error_msg =
+                "One or more file(s) failed to install. " + failed_items;
+            if (installed > 0)
+                activity.partial(error_msg);
+            else
+                activity.fail(error_msg);
+            return Failed(connection, MHD_HTTP_OK, error_msg);
+        }
         return Success(connection);
     }
 
@@ -1810,6 +1953,11 @@ namespace
         if (path == nullptr)
             return BadRequest(connection, "Required item parameter missing");
 
+        // Reading PARAM.SFO/ICON0 out of a (potentially large) package:
+        // registered so a slow read is visible instead of looking like a hung
+        // page.
+        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB);
+
         pthread_mutex_lock(&g_pkg_tmp_mutex);
 
         // Start clean so hasIcon reflects this package, not an earlier call.
@@ -1819,6 +1967,7 @@ namespace
         if (!INSTALLER::ExtractLocalPkg(path, TMP_SFO_PATH, TMP_ICON_PATH))
         {
             pthread_mutex_unlock(&g_pkg_tmp_mutex);
+            activity.fail("Cannot read this package");
             return Failed(connection, MHD_HTTP_OK, "Cannot read this package");
         }
 
@@ -1871,13 +2020,22 @@ namespace
         if (FS::FileExists(zip_path.c_str()))
             FS::Rm(zip_path.c_str());
 
+        Activities::Guard activity(ACTIVITY_COMPRESS, STR_COMPRESSING, ACTIVITY_WEB);
+        Activities::Item(activity.id, zip_path);
+
         zip_t *zf = zip_open(zip_path.c_str(), ZIP_CREATE, NULL);
         if (zf == NULL)
+        {
+            activity.fail("Failed to create zip");
             return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
+        }
 
         const size_t len = json_object_array_length(items);
         for (size_t i = 0; i < len; i++)
         {
+            if (Activities::Stopped())
+                break;
+
             const char *item = json_object_get_string(json_object_array_get_idx(items, i));
             if (item == nullptr)
                 continue;
@@ -1889,11 +2047,21 @@ namespace
             if (ret <= 0)
             {
                 zip_close(zf);
+                // Cancelled: keep the partial archive and answer quietly.
+                if (Activities::Stopped())
+                {
+                    Activities::Finish(activity.id, ACTIVITY_CANCELLED);
+                    return Success(connection);
+                }
                 FS::Rm(zip_path.c_str());
+                activity.fail("Failed to create zip");
                 return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
             }
         }
         zip_close(zf);
+
+        if (Activities::Stopped())
+            Activities::Finish(activity.id, ACTIVITY_CANCELLED);
         return Success(connection);
     }
 
@@ -1910,6 +2078,10 @@ namespace
             return BadRequest(connection, "Required item, destination, folderName parameter missing");
 
         const std::string extract_folder = std::string(destination) + "/" + folder_name;
+
+        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB);
+        Activities::Item(activity.id, extract_folder);
+
         FS::MkDirs(extract_folder.c_str());
 
         DirEntry entry;
@@ -1917,7 +2089,17 @@ namespace
         entry.isDir = false;
 
         if (ZipUtil::Extract(entry, extract_folder) != 1)
+        {
+            // A cancelled extraction keeps the files written so far and is not
+            // reported as an error (the extract loop stops at the next entry).
+            if (Activities::Stopped())
+            {
+                Activities::Finish(activity.id, ACTIVITY_CANCELLED);
+                return Success(connection);
+            }
+            activity.fail("Failed to extract file");
             return Failed(connection, MHD_HTTP_OK, "Failed to extract file");
+        }
         return Success(connection);
     }
 
@@ -1932,9 +2114,9 @@ namespace
     // delimiter-sized carry buffer is ever held in memory, so the body size
     // is unbounded. Chunk 0 recreates the file, later chunks first truncate
     // it back to their start offset so the append lands where the chunk
-    // belongs (PS4 ref 4185-4392). PS3 has no activity tracker, so there is
-    // no cancellation mid-upload; an aborted upload leaves its partial file
-    // behind for the resume path.
+    // belongs (PS4 ref 4185-4392). Chunked uploads are not registered as
+    // activities, so there is no cancellation mid-upload; an aborted upload
+    // leaves its partial file behind for the resume path.
 
     static int HexDigit(char c)
     {
@@ -2561,8 +2743,8 @@ namespace
     }
 
     // POST /__remote__/remove — {site?,files:[],dirs:[]}. Files go through
-    // Delete, folders through the recursive DeleteRemoteTree walk (the
-    // clients' own Rmdir(path, true) touches native progress globals).
+    // Delete, folders through the recursive DeleteRemoteTree walk (the walk
+    // checks the tracker's stop flag, so a cancel unwinds mid-tree).
     enum MHD_Result HandleRemoteRemove(struct MHD_Connection *connection, json_object *body)
     {
         json_object *files = JsonGet(body, "files");
@@ -2573,6 +2755,8 @@ namespace
         RemoteClient *client = AcquireRemoteClient(connection, site, &held);
         if (client == nullptr)
             return MHD_YES; // error already queued
+
+        Activities::Guard activity(ACTIVITY_DELETE, STR_DELETING, ACTIVITY_WEB, ACTIVITY_REMOTE);
 
         std::string failed_items;
         size_t count = 0;
@@ -2585,6 +2769,7 @@ namespace
                 const char *item = json_object_get_string(json_object_array_get_idx(files, i));
                 if (item == nullptr)
                     continue;
+                Activities::Item(activity.id, item);
                 count++;
                 if (!client->Delete(item))
                     failed_items += std::string(item) + ",";
@@ -2599,16 +2784,27 @@ namespace
                 const char *item = json_object_get_string(json_object_array_get_idx(dirs, i));
                 if (item == nullptr)
                     continue;
+                Activities::Item(activity.id, item);
                 count++;
                 if (!Actions::DeleteRemoteTree(client, item))
-                    failed_items += std::string(item) + ",";
+                {
+                    // A cancel mid-tree is not a failure.
+                    if (!Activities::Stopped())
+                        failed_items += std::string(item) + ",";
+                }
             }
         }
 
         if (count == 0)
+        {
+            activity.fail("Nothing to remove");
             return BadRequest(connection, "Nothing to remove");
-        if (!failed_items.empty())
+        }
+        if (!failed_items.empty() && !Activities::Stopped())
+        {
+            activity.fail("Failed to remove: " + failed_items);
             return Failed(connection, MHD_HTTP_OK, "Failed to remove: " + failed_items);
+        }
         return Success(connection);
     }
 
@@ -2726,13 +2922,20 @@ namespace
 
         const bool native = (client->SupportedActions() & REMOTE_ACTION_COPY) != 0;
 
+        Activities::Guard activity(ACTIVITY_COPY, STR_COPYING, ACTIVITY_WEB, ACTIVITY_REMOTE);
+
         std::string failed_items;
+        size_t failed_count = 0;
         const size_t len = json_object_array_length(items);
         for (size_t i = 0; i < len; i++)
         {
+            if (Activities::Stopped())
+                break;
+
             const char *item = json_object_get_string(json_object_array_get_idx(items, i));
             if (item == nullptr)
                 continue;
+            Activities::Item(activity.id, item);
 
             const std::string source(item);
             const std::string target = RemoteTargetPath(dest, source);
@@ -2743,12 +2946,22 @@ namespace
             else
                 ok = Actions::CopyRemoteTree(client, source, target, RemoteProbeIsDir(client, source));
 
-            if (!ok)
+            if (!ok && !Activities::Stopped())
+            {
                 failed_items += source + ",";
+                failed_count++;
+            }
         }
 
-        if (!failed_items.empty())
+        // A cancelled copy is not a failure.
+        if (!failed_items.empty() && !Activities::Stopped())
+        {
+            if (failed_count < len)
+                activity.partial("Failed to copy: " + failed_items);
+            else
+                activity.fail("Failed to copy: " + failed_items);
             return Failed(connection, MHD_HTTP_OK, "Failed to copy: " + failed_items);
+        }
         return Success(connection);
     }
 
@@ -2769,13 +2982,20 @@ namespace
 
         const bool native = (client->SupportedActions() & REMOTE_ACTION_COPY) != 0;
 
+        Activities::Guard activity(ACTIVITY_MOVE, STR_MOVING, ACTIVITY_WEB, ACTIVITY_REMOTE);
+
         std::string failed_items;
+        size_t failed_count = 0;
         const size_t len = json_object_array_length(items);
         for (size_t i = 0; i < len; i++)
         {
+            if (Activities::Stopped())
+                break;
+
             const char *item = json_object_get_string(json_object_array_get_idx(items, i));
             if (item == nullptr)
                 continue;
+            Activities::Item(activity.id, item);
 
             const std::string source(item);
             const std::string target = RemoteTargetPath(dest, source);
@@ -2792,12 +3012,22 @@ namespace
                                 : client->Delete(source) != 0;
             }
 
-            if (!ok)
+            if (!ok && !Activities::Stopped())
+            {
                 failed_items += source + ",";
+                failed_count++;
+            }
         }
 
-        if (!failed_items.empty())
+        // A cancelled move is not a failure.
+        if (!failed_items.empty() && !Activities::Stopped())
+        {
+            if (failed_count < len)
+                activity.partial("Failed to move: " + failed_items);
+            else
+                activity.fail("Failed to move: " + failed_items);
             return Failed(connection, MHD_HTTP_OK, "Failed to move: " + failed_items);
+        }
         return Success(connection);
     }
 
@@ -2806,8 +3036,8 @@ namespace
     // POST /__remote__/extract — {site?,item,destination,folderName}: extracts
     // an archive that lives on the remote site into a local folder, through
     // the same libarchive path as the local endpoint (with a remote client).
-    // Like M4's local extract this touches the native progress globals
-    // (accepted caveat, plan §5.5).
+    // Like M4's local extract this is registered as a web-origin activity,
+    // cancellable from either UI.
     enum MHD_Result HandleRemoteExtract(struct MHD_Connection *connection, json_object *body)
     {
         const char *item = JsonStr(body, "item");
@@ -2822,7 +3052,10 @@ namespace
         if (client == nullptr)
             return MHD_YES; // error already queued
 
+        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB, ACTIVITY_REMOTE);
+
         const std::string extract_folder = std::string(destination) + "/" + folder_name;
+        Activities::Item(activity.id, extract_folder);
         FS::MkDirs(extract_folder);
 
         DirEntry entry;
@@ -2830,13 +3063,23 @@ namespace
         entry.isDir = false;
 
         if (ZipUtil::Extract(entry, extract_folder, client) != 1)
+        {
+            // A cancelled extraction keeps the files written so far.
+            if (Activities::Stopped())
+            {
+                Activities::Finish(activity.id, ACTIVITY_CANCELLED);
+                return Success(connection);
+            }
+            activity.fail("Failed to extract file");
             return Failed(connection, MHD_HTTP_OK, "Failed to extract file");
+        }
         return Success(connection);
     }
 
     // POST /__remote__/pkg_info — {site?,path} → {params:{},hasIcon}. Same
     // staging slot as the local endpoint (g_pkg_tmp_mutex, plan §5.4); like
-    // PS4 the response is NOT wrapped in "result".
+    // PS4 the response is NOT wrapped in "result". Registered as an activity:
+    // reading the package can mean a full remote download.
     enum MHD_Result HandleRemotePkgInfo(struct MHD_Connection *connection, json_object *body)
     {
         const char *path = JsonStr(body, "path");
@@ -2849,6 +3092,8 @@ namespace
         if (client == nullptr)
             return MHD_YES; // error already queued
 
+        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB, ACTIVITY_REMOTE);
+
         pthread_mutex_lock(&g_pkg_tmp_mutex);
 
         // Start clean so hasIcon reflects this package, not an earlier call.
@@ -2858,6 +3103,7 @@ namespace
         if (!INSTALLER::ExtractRemotePkg(client, path, TMP_SFO_PATH, TMP_ICON_PATH))
         {
             pthread_mutex_unlock(&g_pkg_tmp_mutex);
+            activity.fail("Cannot read this package");
             return Failed(connection, MHD_HTTP_OK, "Cannot read this package");
         }
 
@@ -2939,9 +3185,11 @@ namespace
     }
 
     // POST /__remote__/install_pkg — {site?,path,size?}: installs a remote
-    // package on the console. Synchronous by plan decision (the PS3 server
-    // has no activity tracker); PS3 has no archive-install machinery, so only
-    // direct .pkg files (or .pkg files inside a folder) are installed.
+    // package on the console. Synchronous by plan decision; registered as a
+    // web-origin activity so both UIs see it and can cancel it (the download
+    // inside InstallPkgByDownload polls Stopped()). PS3 has no archive-install
+    // machinery, so only direct .pkg files (or .pkg files inside a folder) are
+    // installed.
     enum MHD_Result HandleRemoteInstallPkg(struct MHD_Connection *connection, json_object *body)
     {
         const char *path = JsonStr(body, "path");
@@ -2954,15 +3202,24 @@ namespace
         if (client == nullptr)
             return MHD_YES; // error already queued
 
+        Activities::Guard activity(ACTIVITY_INSTALL, STR_INSTALLING, ACTIVITY_WEB, ACTIVITY_REMOTE);
+
         std::vector<std::string> targets;
         CollectRemotePkgPaths(client, path, &targets, 0);
         if (targets.empty())
+        {
+            activity.fail("No package found in this folder");
             return Failed(connection, MHD_HTTP_OK, "No package found in this folder");
+        }
 
         int installed = 0;
         std::string failed_items;
         for (size_t i = 0; i < targets.size(); i++)
         {
+            if (Activities::Stopped())
+                break;
+            Activities::Item(activity.id, targets[i]);
+
             PKGHeader header;
             memset(&header, 0, sizeof(header));
             if (client->Head(targets[i], &header, sizeof(header)) != 1 ||
@@ -2992,7 +3249,15 @@ namespace
         }
 
         if (!failed_items.empty())
-            return Failed(connection, MHD_HTTP_OK, "One or more file(s) failed to install. " + failed_items);
+        {
+            const std::string error_msg =
+                "One or more file(s) failed to install. " + failed_items;
+            if (installed > 0)
+                activity.partial(error_msg);
+            else
+                activity.fail(error_msg);
+            return Failed(connection, MHD_HTTP_OK, error_msg);
+        }
         return Success(connection);
     }
 
@@ -3145,6 +3410,8 @@ namespace
     bool CopyLocalToRemoteJob(RemoteClient *client, const CopyJob *job, const std::string &src,
                               const std::string &dest, uint64_t *loaded, std::string *failed)
     {
+        if (Activities::Stopped())
+            return false;
         if (job->skip.find(dest) != job->skip.end())
             return true;
 
@@ -3191,6 +3458,8 @@ namespace
     bool CopyRemoteToLocalJob(RemoteClient *client, const CopyJob *job, const std::string &src,
                               const std::string &dest, bool is_dir, uint64_t *loaded, std::string *failed)
     {
+        if (Activities::Stopped())
+            return false;
         if (job->skip.find(dest) != job->skip.end())
             return true;
 
@@ -3233,10 +3502,25 @@ namespace
         std::string failed_items;
         uint64_t loaded = 0;
 
+        // The async job is a web-origin activity; UpdateTransfer also feeds
+        // the tracker through the id stored below, so both UIs see the same
+        // progress and either can cancel it.
+        Activities::Guard activity(ACTIVITY_COPY,
+                                   job->to_remote ? STR_UPLOADING : STR_DOWNLOADING,
+                                   ACTIVITY_WEB, ACTIVITY_REMOTE);
+        {
+            pthread_mutex_lock(&g_transfer_mutex);
+            std::map<std::string, WebTransfer>::iterator it = g_transfers.find(job->id);
+            if (it != g_transfers.end())
+                it->second.activity_id = activity.id;
+            pthread_mutex_unlock(&g_transfer_mutex);
+        }
+
         std::shared_ptr<RemoteClient> held = RemotePool::AcquireShared(job->settings);
         RemoteClient *client = held.get();
         if (client == nullptr)
         {
+            activity.fail("Could not connect");
             FinishTransfer(job->id, 2, "Could not connect");
             delete job;
             return nullptr;
@@ -3246,6 +3530,7 @@ namespace
         for (size_t i = 0; i < job->items.size(); i++)
         {
             const CopyItem &item = job->items[i];
+            Activities::Item(activity.id, item.path);
             if (job->to_remote)
             {
                 if (item.is_dir)
@@ -3273,6 +3558,9 @@ namespace
 
         for (size_t i = 0; i < job->items.size(); i++)
         {
+            if (Activities::Stopped())
+                break;
+
             const CopyItem &item = job->items[i];
             std::string target = job->dest;
             if (!target.empty() && target[target.size() - 1] != '/')
@@ -3285,8 +3573,16 @@ namespace
                 CopyRemoteToLocalJob(client, job, item.path, target, item.is_dir, &loaded, &failed_items);
         }
 
-        if (!failed_items.empty())
+        if (Activities::Stopped())
+        {
+            // The Guard's destructor records CANCELLED.
+            FinishTransfer(job->id, 3, "Cancelled");
+        }
+        else if (!failed_items.empty())
+        {
+            activity.fail("Failed: " + failed_items);
             FinishTransfer(job->id, 2, "Failed: " + failed_items);
+        }
         else
             FinishTransfer(job->id, 1, "");
 
@@ -3509,16 +3805,31 @@ namespace
     {
         UrlDownloadJob *job = static_cast<UrlDownloadJob *>(argp);
 
+        // Web-origin download. The BaseClient progress callback feeds the
+        // tracker through ProgressCurrent; CHTTPClient does not poll the stop
+        // flag mid-transfer, so cancellation takes effect between retries.
+        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB, ACTIVITY_LOCAL);
+
         std::string host;
         std::string path;
         if (SplitHttpUrl(job->url, &host, &path))
         {
+            bool ok = false;
             for (int attempt = 0; attempt <= job->retries; attempt++)
             {
+                if (Activities::Stopped())
+                    break;
+
                 BaseClient client;
                 if (client.Connect(host, "", "") && client.Get(job->dest, path) != 0)
+                {
+                    ok = true;
                     break;
+                }
             }
+
+            if (!ok && !Activities::Stopped())
+                activity.fail("Failed to download");
         }
 
         delete job;
@@ -3529,7 +3840,9 @@ namespace
     // retries?,num_of_threads?}: downloads a plain HTTP(S) URL to the local
     // file `dest` (the UI sends the full target path). PS3 has no debrid and
     // no parallel URL downloader, so those options are ignored and the
-    // download runs detached (the UI does not poll a transfer for it).
+    // download runs detached (the UI does not poll a transfer for it); the
+    // worker is registered as a web-origin activity, cancellable between
+    // retries.
     enum MHD_Result HandleDownloadUrl(struct MHD_Connection *connection, json_object *body)
     {
         const char *url = JsonStr(body, "url");
@@ -3663,8 +3976,8 @@ namespace
             if (strcmp(url, "/__local__/pkg_icon") == 0)
                 return HandlePkgIcon(connection);
             if (strcmp(url, "/__local__/activities") == 0)
-                // PS4 answers with a bare array; the UI reads it directly.
-                return SendJson(connection, MHD_HTTP_OK, "[]");
+                // Bare array (PS4 shape); the UI reads it directly.
+                return HandleActivities(connection);
             if (strcmp(url, "/__local__/transfer") == 0)
                 return HandleTransfer(connection);
             return SendText(connection, MHD_HTTP_NOT_FOUND, "Not Found", "text/plain");
@@ -3774,12 +4087,11 @@ namespace
             ret = HandleLogin(connection, body);
         else if (strcmp(url, "/__local__/logout") == 0)
             ret = HandleLogout(connection);
-        // ---- stubs (plan §4.4): no-op success so the UI never errors ----
+        // ---- activities (Phase 4): real tracker endpoints ----
         else if (strcmp(url, "/__local__/activities/cancel") == 0)
-            ret = Success(connection);
+            ret = HandleActivitiesCancel(connection, body);
         else if (strcmp(url, "/__local__/activities/clear") == 0)
-            // PS4 shape: { "removed": N }; PS3 has nothing to clear.
-            ret = SendJson(connection, MHD_HTTP_OK, "{ \"removed\": 0 }");
+            ret = HandleActivitiesClear(connection);
         else
             ret = SendText(connection, MHD_HTTP_NOT_FOUND, "Not Found", "text/plain");
 

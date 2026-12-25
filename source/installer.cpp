@@ -387,10 +387,29 @@ namespace INSTALLER
 		return c->client->GetRange(*c->path, out, size, offset) == 1;
 	}
 
+	// XORs one decrypted 16-byte block into `out`, bounded so only the bytes
+	// the caller's `size`-byte buffer holds are ever written. `out` index k
+	// maps to block-stream byte (k + pre); block `block_index` covers stream
+	// bytes [block_index*16, block_index*16+16). The block-aligned writes
+	// this replaces spilled up to 15 bytes past the buffer (heap corruption
+	// on the first entry-name read of any non-multiple-of-16 size).
+	static void CopyDecryptedBlock(uint8_t *out, const uint8_t *enc_blk,
+								   const uint8_t *ks, uint64_t block_index,
+								   uint32_t pre, uint64_t size)
+	{
+		const uint64_t block_lo = block_index * 16;
+		const uint64_t lo = (block_lo >= pre) ? (block_lo - pre) : 0;
+		const uint64_t hi_block = block_lo + 16 - pre;
+		const uint64_t hi = (hi_block < size) ? hi_block : size;
+		for (uint64_t k = lo; k < hi; k++)
+			out[k] = (uint8_t)(enc_blk[k + pre - block_lo] ^ ks[k + pre - block_lo]);
+	}
+
 	// Decrypts `size` bytes at `pos` (relative to the data section start)
 	// into `out`. Both keystreams are per-block seekable, so only the blocks
-	// overlapping the range are processed. Returns false when the range is
-	// too large or a read/decrypt step fails.
+	// overlapping the range are processed. Writes exactly `size` bytes; the
+	// block-aligned intermediate never spills past the caller's buffer.
+	// Returns false when the range is too large or a read/decrypt step fails.
 	static bool DecryptPkgRange(PkgRangeRead read, void *ctx, uint64_t data_offset, bool retail,
 								const uint8_t *keymat, uint64_t pos,
 								uint64_t size, uint8_t *out)
@@ -431,8 +450,7 @@ namespace INSTALLER
 					aes_free(&ctx);
 					return false;
 				}
-				for (uint32_t j = 0; j < 16; j++)
-					out[i * 16 + j] = (uint8_t)(enc[i * 16 + j] ^ ks[j]);
+				CopyDecryptedBlock(out, enc.data() + i * 16, ks, i, pre, size);
 				Ps3CounterIncBe128(counter);
 			}
 			aes_free(&ctx);
@@ -456,13 +474,10 @@ namespace INSTALLER
 
 				uint8_t digest[20];
 				sha1(buf, sizeof(buf), digest);
-				for (uint32_t j = 0; j < 16; j++)
-					out[i * 16 + j] = (uint8_t)(enc[i * 16 + j] ^ digest[j]);
+				CopyDecryptedBlock(out, enc.data() + i * 16, digest, i, pre, size);
 			}
 		}
 
-		if (pre != 0)
-			memmove(out, out + pre, (size_t)size);
 		return true;
 	}
 

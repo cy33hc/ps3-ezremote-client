@@ -154,7 +154,6 @@ namespace Actions
     };
 
     static pthread_mutex_t parallel_mutex = PTHREAD_MUTEX_INITIALIZER;
-    static uint64_t parallel_progress = 0;
     static pthread_mutex_t parallel_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
     static ParallelPendingChunk *parallel_queue_head;
     static ParallelPendingChunk *parallel_queue_tail;
@@ -195,7 +194,6 @@ namespace Actions
 
     static int FtpCallback(int64_t xfered, void *arg)
     {
-        bytes_transfered = xfered;
         if (arg != nullptr)
         {
             RemoteClient *client = static_cast<RemoteClient *>(arg);
@@ -440,7 +438,6 @@ namespace Actions
             Activities::ItemCurrent(it->path);
             FS::RmRecursive(it->path);
         }
-        activity_inprogess = false;
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
         return nullptr;
@@ -451,7 +448,6 @@ namespace Actions
         int ret = pthread_create(&bk_activity_thid, NULL, DeleteSelectedLocalFilesThread, NULL);
         if (ret != 0)
         {
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             selected_action = ACTION_REFRESH_LOCAL_FILES;
         }
@@ -464,7 +460,6 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
@@ -483,7 +478,6 @@ namespace Actions
                     RemotePool::CurrentClient()->Rmdir(it->path, true);
                 else
                 {
-                    sprintf(activity_message, "%s %s", lang_strings[STR_DELETING], it->path.c_str());
                     if (!RemotePool::CurrentClient()->Delete(it->path))
                     {
                         sprintf(status_message, "%s - %s", lang_strings[STR_FAILED], RemotePool::CurrentClient()->LastResponse());
@@ -497,7 +491,6 @@ namespace Actions
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
             Disconnect();
         }
-        activity_inprogess = false;
         Windows::SetModalMode(false);
         return nullptr;
     }
@@ -507,7 +500,6 @@ namespace Actions
         int res = pthread_create(&bk_activity_thid, NULL, DeleteSelectedRemotesFilesThread, NULL);
         if (res != 0)
         {
-            activity_inprogess = false;
             Windows::SetModalMode(false);
         }
     }
@@ -521,7 +513,6 @@ namespace Actions
     {
         char message[256];
         snprintf(message, sizeof(message), "%s (%d/%d)", lang_strings[STR_RETRYING], retry, total_retries);
-        snprintf(retry_message, 256, "%s", message);
         Activities::MessageCurrent(message);
     }
 
@@ -552,7 +543,6 @@ namespace Actions
             snprintf(message, sizeof(message), "%s (%.2f KB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / 1024.0);
         else
             snprintf(message, sizeof(message), "%s (%llu B)", lang_strings[STR_RESUMING_DOWNLOAD], (unsigned long long)downloaded);
-        snprintf(retry_message, 256, "%s", message);
         Activities::MessageCurrent(message);
     }
 
@@ -589,7 +579,6 @@ namespace Actions
             SetResumeMessage((uint64_t)existing_part);
         else
         {
-            retry_message[0] = '\0';
             Activities::MessageCurrent("");
         }
 
@@ -611,7 +600,6 @@ namespace Actions
             if (offset == total_size)
             {
                 int ret = FS::Move(part, dest_path) ? 1 : 0;
-                retry_message[0] = '\0';
                 Activities::MessageCurrent("");
                 return ret;
             }
@@ -622,7 +610,6 @@ namespace Actions
             if (after == (int64_t)total_size)
             {
                 int ret = FS::Move(part, dest_path) ? 1 : 0;
-                retry_message[0] = '\0';
                 Activities::MessageCurrent("");
                 return ret;
             }
@@ -661,13 +648,8 @@ namespace Actions
 
     // Feeds the job's activity with the aggregate landed count, so the UI
     // shows one progress bar for the whole file instead of per-worker counts.
-    static void ParallelProgressAdd(const ParallelJob *job, uint64_t bytes)
+    static void ParallelProgressAdd(const ParallelJob *job)
     {
-        pthread_mutex_lock(&parallel_mutex);
-        parallel_progress += bytes;
-        bytes_transfered = (int64_t)parallel_progress;
-        pthread_mutex_unlock(&parallel_mutex);
-
         if (job->activity_id != 0)
             Activities::Progress(job->activity_id, job->total_landed, job->total_size);
         else
@@ -711,9 +693,6 @@ namespace Actions
     {
         char message[256];
         snprintf(message, sizeof(message), "%s (%d/%d)", lang_strings[STR_RETRYING], retry, total_retries);
-        pthread_mutex_lock(&parallel_mutex);
-        snprintf(retry_message, 256, "%s", message);
-        pthread_mutex_unlock(&parallel_mutex);
         if (job->activity_id != 0)
             Activities::Message(job->activity_id, message);
         else
@@ -1159,7 +1138,7 @@ namespace Actions
             job->landed[node->part] = offset + size - node->part * job->part_size;
             job->total_landed += size;
 
-            ParallelProgressAdd(job, size);
+            ParallelProgressAdd(job);
 
             if (job->state_file >= 0)
             {
@@ -1267,7 +1246,6 @@ namespace Actions
                         int ret = FS::Move(part, dest_path) ? 1 : 0;
                         if (ret)
                             FS::Rm(state);
-                        retry_message[0] = '\0';
                         Activities::MessageCurrent("");
                         return ret;
                     }
@@ -1316,7 +1294,6 @@ namespace Actions
             else if (prefix > 0 && prefix == total_size)
             {
                 // A finished single-stream download whose rename never ran.
-                retry_message[0] = '\0';
                 Activities::MessageCurrent("");
                 return FS::Move(part, dest_path) ? 1 : 0;
             }
@@ -1392,7 +1369,6 @@ namespace Actions
             SetResumeMessage(already);
         else
         {
-            retry_message[0] = '\0';
             Activities::MessageCurrent("");
         }
 
@@ -1402,11 +1378,6 @@ namespace Actions
             parallel_allocated = on_disk > 0 ? (uint64_t)on_disk : 0;
             pthread_mutex_unlock(&parallel_alloc_mutex);
         }
-
-        pthread_mutex_lock(&parallel_mutex);
-        parallel_progress = already;
-        bytes_transfered = (int64_t)already;
-        pthread_mutex_unlock(&parallel_mutex);
 
         parallel_abort = false;
         parallel_workers_remaining.store(num_threads);
@@ -1514,7 +1485,6 @@ namespace Actions
             int ret = FS::Move(part, dest_path) ? 1 : 0;
             if (ret)
                 FS::Rm(state);
-            retry_message[0] = '\0';
             Activities::MessageCurrent("");
             return ret;
         }
@@ -1534,7 +1504,6 @@ namespace Actions
         RemoteClient *client = RemotePool::CurrentClient();
         std::string part = PartialPath(dest);
         int attempts = remote_settings->transfer_retries + 1;
-        retry_message[0] = '\0';
         Activities::MessageCurrent("");
 
         for (int attempt = 0; attempt < attempts; attempt++)
@@ -1552,14 +1521,11 @@ namespace Actions
 
             if (offset < total_size)
             {
-                prev_tick = Util::GetTick();
-                sprintf(activity_message, "%s %s\n", lang_strings[STR_UPLOADING], src);
                 int ret = client->Put(src, part, offset);
                 if (ret < 0)
                 {
                     // The client rejected resuming (e.g. WebDAV PATCH is not
                     // supported). Do not retry the same unsupported operation.
-                    retry_message[0] = '\0';
                     Activities::MessageCurrent("");
                     return 0;
                 }
@@ -1574,7 +1540,6 @@ namespace Actions
             {
                 if (client->Rename(part, dest))
                 {
-                    retry_message[0] = '\0';
                     Activities::MessageCurrent("");
                     return 1;
                 }
@@ -1585,7 +1550,6 @@ namespace Actions
                     client->Delete(dest);
                     if (client->Rename(part, dest))
                     {
-                        retry_message[0] = '\0';
                         Activities::MessageCurrent("");
                         return 1;
                     }
@@ -1619,12 +1583,10 @@ namespace Actions
         confirm_kind = CONFIRM_KIND_OVERWRITE;
         confirm_state = CONFIRM_WAIT;
         action_to_take = selected_action;
-        activity_inprogess = false;
         while (confirm_state == CONFIRM_WAIT)
         {
             sysUsleep(100000);
         }
-        activity_inprogess = true;
         selected_action = action_to_take;
         if (confirm_state == CONFIRM_ALL)
         {
@@ -1636,7 +1598,6 @@ namespace Actions
         {
             // Cancel stops the whole transfer: skip this file and abort
             // every remaining file in the current operation.
-            stop_activity = true;
             Activities::Cancel(Activities::CurrentId());
             confirm_state = CONFIRM_NO;
         }
@@ -1647,7 +1608,6 @@ namespace Actions
     int UploadFile(const char *src, const char *dest)
     {
         int ret;
-        retry_message[0] = '\0';
         Activities::MessageCurrent("");
         if (!RemotePool::CurrentClient()->Ping())
         {
@@ -1671,7 +1631,6 @@ namespace Actions
 
         if (confirm_state == CONFIRM_YES)
         {
-            prev_tick = Util::GetTick();
 
             int64_t local_size = FS::GetSize(src);
             if (local_size > (int64_t)remote_settings->resume_file_size && RemotePool::CurrentClient()->SupportsResumeUpload(dest))
@@ -1719,10 +1678,6 @@ namespace Actions
                 else
                 {
                     Activities::ItemCurrent(entries[i].path);
-                    snprintf(activity_message, 1024, "%s %s", lang_strings[STR_UPLOADING], entries[i].path.c_str());
-                    bytes_to_download = entries[i].file_size;
-                    bytes_transfered = 0;
-                    prev_tick = Util::GetTick();
                     ret = UploadFile(entries[i].path.c_str(), new_path);
                     if (ret <= 0)
                     {
@@ -1740,8 +1695,6 @@ namespace Actions
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
             Activities::ItemCurrent(src.path);
-            snprintf(activity_message, 1024, "%s %s", lang_strings[STR_UPLOADING], src.name.c_str());
-            bytes_to_download = src.file_size;
             ret = UploadFile(src.path.c_str(), new_path);
             if (ret <= 0)
             {
@@ -1766,12 +1719,9 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            file_transfering = false;
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
-        file_transfering = true;
 
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
@@ -1789,8 +1739,6 @@ namespace Actions
                 Upload(*it, target.c_str());
             }
         }
-        activity_inprogess = false;
-        file_transfering = false;
         multi_selected_local_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_REMOTE_FILES;
@@ -1811,8 +1759,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            activity_inprogess = false;
-            file_transfering = false;
             multi_selected_local_files.clear();
             Windows::SetModalMode(false);
             selected_action = ACTION_REFRESH_REMOTE_FILES;
@@ -1821,10 +1767,9 @@ namespace Actions
 
     int DownloadFile(const char *src, const char *dest)
     {
-        bytes_transfered = 0;
-        prev_tick = Util::GetTick();
         parallel_error[0] = '\0';
-        if (!RemotePool::CurrentClient()->Size(src, &bytes_to_download))
+        int64_t download_size = 0;
+        if (!RemotePool::CurrentClient()->Size(src, &download_size))
         {
             RemotePool::CurrentClient()->Quit();
             sprintf(status_message, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
@@ -1846,13 +1791,12 @@ namespace Actions
 
         if (confirm_state == CONFIRM_YES)
         {
-            prev_tick = Util::GetTick();
 
-            if (bytes_to_download > (int64_t)remote_settings->resume_file_size && bytes_to_download > 0 && RemotePool::CurrentClient()->SupportsRange(src))
+            if (download_size > (int64_t)remote_settings->resume_file_size && download_size > 0 && RemotePool::CurrentClient()->SupportsRange(src))
             {
                 if (remote_settings->parallel_download_threads > 1)
-                    return DownloadFileParallel(src, dest, (uint64_t)bytes_to_download);
-                return DownloadFileResumable(src, dest, (uint64_t)bytes_to_download);
+                    return DownloadFileParallel(src, dest, (uint64_t)download_size);
+                return DownloadFileResumable(src, dest, (uint64_t)download_size);
             }
 
             return RemotePool::CurrentClient()->Get(dest, src);
@@ -1897,7 +1841,6 @@ namespace Actions
                 else
                 {
                     Activities::ItemCurrent(entries[i].path);
-                    snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DOWNLOADING], entries[i].path.c_str());
                     ret = DownloadFile(entries[i].path.c_str(), new_path);
                     if (ret <= 0)
                     {
@@ -1918,7 +1861,6 @@ namespace Actions
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
             Activities::ItemCurrent(src.path);
-            snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DOWNLOADING], src.path.c_str());
             ret = DownloadFile(src.path.c_str(), new_path);
             if (ret <= 0)
             {
@@ -1946,12 +1888,9 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            file_transfering = false;
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
-        file_transfering = true;
 
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
@@ -1970,8 +1909,6 @@ namespace Actions
                 Download(*it, target.c_str());
             }
         }
-        file_transfering = false;
-        activity_inprogess = false;
         multi_selected_remote_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -1992,8 +1929,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             multi_selected_remote_files.clear();
             Windows::SetModalMode(false);
             selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -2005,11 +1940,6 @@ namespace Actions
         char local_file[2000];
         sprintf(local_file, "%s/%s.pkg", temp_folder, header->content_id);
 
-        sprintf(activity_message, "%s %s to %s", lang_strings[STR_DOWNLOADING], filename.c_str(), local_file);
-        RemotePool::CurrentClient()->Size(filename, &bytes_to_download);
-        bytes_transfered = 0;
-        prev_tick = Util::GetTick();
-        file_transfering = true;
         int ret = RemotePool::CurrentClient()->Get(local_file, filename);
         if (ret == 0)
             return 0;
@@ -2054,8 +1984,6 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            file_transfering = false;
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
@@ -2076,20 +2004,16 @@ namespace Actions
         if (remote_settings->enable_bd)
         {
             std::string url = INSTALLER::getRemoteUrl(files.begin()->path);
-            sprintf(activity_message, "%s", lang_strings[STR_CHECKING_REMOTE_SERVER_MSG]);
             Activities::MessageCurrent(lang_strings[STR_CHECKING_REMOTE_SERVER_MSG]);
-            file_transfering = false;
             if (!INSTALLER::canInstallRemotePkg(url))
             {
                 confirm_kind = CONFIRM_KIND_YESNO;
                 confirm_state = CONFIRM_WAIT;
                 action_to_take = selected_action;
-                activity_inprogess = false;
                 while (confirm_state == CONFIRM_WAIT)
                 {
                     sysUsleep(100000);
                 }
-                activity_inprogess = true;
                 selected_action = action_to_take;
 
                 if (confirm_state == CONFIRM_YES)
@@ -2112,7 +2036,6 @@ namespace Actions
             if (Activities::Stopped())
                 break;
             Activities::CountCurrent(index + 1, (uint32_t)files.size());
-            sprintf(activity_message, "%s %s", lang_strings[STR_INSTALLING], it->name.c_str());
 
             if (!it->isDir)
             {
@@ -2162,7 +2085,6 @@ namespace Actions
                     lang_strings[STR_INSTALL_SKIPPED], skipped);
         }
     finish:
-        activity_inprogess = false;
         multi_selected_remote_files.clear();
         Windows::SetModalMode(false);
 
@@ -2175,8 +2097,6 @@ namespace Actions
         int res = pthread_create(&bk_activity_thid, NULL, InstallRemotePkgsThread, NULL);
         if (res != 0)
         {
-            activity_inprogess = false;
-            file_transfering = false;
             multi_selected_remote_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2202,7 +2122,6 @@ namespace Actions
             if (Activities::Stopped())
                 break;
             Activities::CountCurrent(index + 1, (uint32_t)files.size());
-            sprintf(activity_message, "%s %s", lang_strings[STR_INSTALLING], it->name.c_str());
 
             if (!it->isDir)
             {
@@ -2223,14 +2142,16 @@ namespace Actions
                             {
                                 if (ret == -1)
                                 {
-                                    sprintf(activity_message, "%s - %s", it->name.c_str(), lang_strings[STR_INSTALL_FROM_DATA_MSG]);
-                                    Activities::MessageCurrent(activity_message);
+                                    char message[256];
+                                    snprintf(message, sizeof(message), "%s - %s", it->name.c_str(), lang_strings[STR_INSTALL_FROM_DATA_MSG]);
+                                    Activities::MessageCurrent(message);
                                     sysUsleep(3000000);
                                 }
                                 else if (ret == -2)
                                 {
-                                    sprintf(activity_message, "%s - %s", it->name.c_str(), lang_strings[STR_ALREADY_INSTALLED_MSG]);
-                                    Activities::MessageCurrent(activity_message);
+                                    char message[256];
+                                    snprintf(message, sizeof(message), "%s - %s", it->name.c_str(), lang_strings[STR_ALREADY_INSTALLED_MSG]);
+                                    Activities::MessageCurrent(message);
                                     sysUsleep(3000000);
                                 }
                                 failed++;
@@ -2252,7 +2173,6 @@ namespace Actions
                     lang_strings[STR_INSTALL_SUCCESS], success, lang_strings[STR_INSTALL_FAILED], failed,
                     lang_strings[STR_INSTALL_SKIPPED], skipped);
         }
-        activity_inprogess = false;
         multi_selected_local_files.clear();
         Windows::SetModalMode(false);
 
@@ -2265,7 +2185,6 @@ namespace Actions
         int res = pthread_create(&bk_activity_thid, NULL, InstallLocalPkgsThread, NULL);
         if (res != 0)
         {
-            activity_inprogess = false;
             multi_selected_local_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2295,7 +2214,6 @@ namespace Actions
                 }
             }
         }
-        activity_inprogess = false;
         multi_selected_local_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -2316,8 +2234,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             multi_selected_local_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2335,8 +2251,6 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            file_transfering = false;
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
@@ -2357,7 +2271,6 @@ namespace Actions
                 }
             }
         }
-        activity_inprogess = false;
         multi_selected_remote_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -2379,8 +2292,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             multi_selected_remote_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2416,7 +2327,6 @@ namespace Actions
         {
             sprintf(status_message, "%s", lang_strings[STR_ERROR_CREATE_ZIP]);
         }
-        activity_inprogess = false;
         multi_selected_local_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -2438,8 +2348,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             multi_selected_local_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2608,7 +2516,6 @@ namespace Actions
 
         if (confirm_state == CONFIRM_YES)
         {
-            prev_tick = Util::GetTick();
             if (isCopy)
                 return FS::Copy(src, dest);
             else
@@ -2666,10 +2573,6 @@ namespace Actions
                 else
                 {
                     Activities::ItemCurrent(entries[i].path);
-                    snprintf(activity_message, 1024, "%s %s", isCopy ? lang_strings[STR_COPYING] : lang_strings[STR_MOVING], entries[i].path.c_str());
-                    bytes_to_download = entries[i].file_size;
-                    bytes_transfered = 0;
-                    prev_tick = Util::GetTick();
                     ret = CopyOrMoveLocalFile(entries[i].path.c_str(), new_path, isCopy);
                     if (ret <= 0)
                     {
@@ -2692,8 +2595,6 @@ namespace Actions
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
             Activities::ItemCurrent(src.path);
-            snprintf(activity_message, 1024, "%s %s", isCopy ? lang_strings[STR_COPYING] : lang_strings[STR_MOVING], src.name.c_str());
-            bytes_to_download = src.file_size;
             ret = CopyOrMoveLocalFile(src.path.c_str(), new_path, isCopy);
             if (ret <= 0)
             {
@@ -2742,7 +2643,6 @@ namespace Actions
         std::string target = job->target;
         delete job;
 
-        file_transfering = true;
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
             if (Activities::Stopped())
@@ -2767,8 +2667,6 @@ namespace Actions
                 CopyOrMove(*it, target.c_str(), false);
             }
         }
-        activity_inprogess = false;
-        file_transfering = false;
         local_paste_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -2786,8 +2684,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             local_paste_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2801,7 +2697,6 @@ namespace Actions
         std::string target = job->target;
         delete job;
 
-        file_transfering = true;
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
             if (Activities::Stopped())
@@ -2833,8 +2728,6 @@ namespace Actions
                 CopyOrMove(*it, target.c_str(), true);
             }
         }
-        activity_inprogess = false;
-        file_transfering = false;
         local_paste_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
@@ -2852,8 +2745,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             local_paste_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2880,7 +2771,6 @@ namespace Actions
 
         if (confirm_state == CONFIRM_YES)
         {
-            prev_tick = Util::GetTick();
             if (isCopy)
                 return RemotePool::CurrentClient()->Copy(src, dest);
             else
@@ -2901,12 +2791,9 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            file_transfering = false;
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
-        file_transfering = false;
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
             if (Activities::Stopped())
@@ -2927,13 +2814,10 @@ namespace Actions
             }
 
             Activities::ItemCurrent(it->path);
-            snprintf(activity_message, 1024, "%s %s", lang_strings[STR_MOVING], it->path.c_str());
             int res = CopyOrMoveRemoteFile(it->path, new_path, false);
             if (res == 0)
                 sprintf(status_message, "%s - %s", it->name.c_str(), lang_strings[STR_FAIL_COPY_MSG]);
         }
-        activity_inprogess = false;
-        file_transfering = false;
         remote_paste_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_REMOTE_FILES;
@@ -2951,8 +2835,6 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             remote_paste_files.clear();
             Windows::SetModalMode(false);
         }
@@ -2994,10 +2876,6 @@ namespace Actions
                 else
                 {
                     Activities::ItemCurrent(entries[i].path);
-                    snprintf(activity_message, 1024, "%s %s", lang_strings[STR_COPYING], entries[i].path.c_str());
-                    bytes_to_download = entries[i].file_size;
-                    bytes_transfered = 0;
-                    prev_tick = Util::GetTick();
                     ret = CopyOrMoveRemoteFile(entries[i].path, new_path, true);
                     if (ret <= 0)
                     {
@@ -3015,7 +2893,6 @@ namespace Actions
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
             Activities::ItemCurrent(src.path);
-            snprintf(activity_message, 1024, "%s %s", lang_strings[STR_COPYING], src.name.c_str());
             ret = CopyOrMoveRemoteFile(src.path, new_path, true);
             if (ret <= 0)
             {
@@ -3040,12 +2917,9 @@ namespace Actions
         if (thread_client.held == nullptr)
         {
             snprintf(status_message, 1023, "%s", lang_strings[STR_CONNECTION_CLOSE_ERR_MSG]);
-            file_transfering = false;
-            activity_inprogess = false;
             Windows::SetModalMode(false);
             return nullptr;
         }
-        file_transfering = false;
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
             if (Activities::Stopped())
@@ -3076,8 +2950,6 @@ namespace Actions
                     sprintf(status_message, "%s - %s", it->name.c_str(), lang_strings[STR_FAIL_COPY_MSG]);
             }
         }
-        activity_inprogess = false;
-        file_transfering = false;
         remote_paste_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_REMOTE_FILES;
@@ -3095,35 +2967,11 @@ namespace Actions
         if (res != 0)
         {
             delete job;
-            file_transfering = false;
-            activity_inprogess = false;
             remote_paste_files.clear();
             Windows::SetModalMode(false);
         }
     }
 
-    /*
-    int DownloadAndInstallPkg(const std::string &filename, pkg_header *header)
-    {
-        char local_file[2000];
-        OrbisDateTime now;
-        OrbisTick tick;
-        sceRtcGetCurrentClockLocalTime(&now);
-        sceRtcGetTick(&now, &tick);
-        sprintf(local_file, "%s/%lu.pkg", temp_folder, tick.mytick);
-
-        sprintf(activity_message, "%s %s to %s", lang_strings[STR_DOWNLOADING], filename.c_str(), local_file);
-        RemotePool::CurrentClient()->Size(filename, &bytes_to_download);
-        bytes_transfered = 0;
-        file_transfering = true;
-        int ret = RemotePool::CurrentClient()->Get(local_file, filename);
-        if (ret == 0)
-            return 0;
-
-        return INSTALLER::InstallLocalPkg(local_file, header, true);
-        return 0;
-    }
-    */
 
     void CreateLocalFile(char *filename)
     {

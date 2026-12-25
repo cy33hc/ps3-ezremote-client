@@ -37,6 +37,7 @@ std::map<std::string, RemoteSettings> site_settings;
 PackageUrlInfo install_pkg_url;
 int max_edit_file_size;
 bool show_hidden_files;
+bool show_activity_dialog = true;
 char temp_folder[256];
 char favorite_urls[MAX_FAVORITE_URLS][512];
 std::map<std::string, PS3Account> ps3_accounts;
@@ -235,6 +236,9 @@ namespace CONFIG
         show_hidden_files = ReadBool(CONFIG_GLOBAL, CONFIG_SHOW_HIDDEN_FILES, false);
         WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_HIDDEN_FILES, show_hidden_files);
 
+        show_activity_dialog = ReadBool(CONFIG_GLOBAL, CONFIG_SHOW_ACTIVITY_DIALOG, true);
+        WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_ACTIVITY_DIALOG, show_activity_dialog);
+
         sprintf(temp_folder, ReadString(CONFIG_GLOBAL, CONFIG_TMP_FOLDER_PATH, TMP_FOLDER_PATH));
         WriteString(CONFIG_GLOBAL, CONFIG_TMP_FOLDER_PATH, temp_folder);
 
@@ -390,6 +394,7 @@ namespace CONFIG
 
         WriteString(CONFIG_GLOBAL, CONFIG_TMP_FOLDER_PATH, temp_folder);
         WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_HIDDEN_FILES, show_hidden_files);
+        WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_ACTIVITY_DIALOG, show_activity_dialog);
         WriteString(CONFIG_GLOBAL, CONFIG_LANGUAGE, language);
         WriteString(CONFIG_HTTP_SERVER, CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH, compressed_file_path);
         // Resume size, retries and parallel download threads are per server,

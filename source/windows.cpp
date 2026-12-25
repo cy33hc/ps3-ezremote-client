@@ -45,9 +45,6 @@ static char retries_text[16];
 static char parallel_threads_text[16];
 
 bool handle_updates = false;
-int64_t bytes_transfered;
-int64_t bytes_to_download;
-uint64_t prev_tick;;
 std::vector<DirEntry> local_files;
 std::vector<DirEntry> remote_files;
 std::set<DirEntry> multi_selected_local_files;
@@ -64,13 +61,14 @@ char remote_file_to_select[256];
 char local_filter[32];
 char remote_filter[32];
 char dialog_editor_text[1024];
-char activity_message[1024];
-char retry_message[256];
 int selected_browser = 0;
 int saved_selected_browser;
-bool activity_inprogess = false;
-bool stop_activity = false;
-bool file_transfering = false;
+// Activities dialog / quit-warning state (the old single-activity progress
+// dialog and its globals are gone; the tracker in activity.cpp owns this).
+bool show_activities = false;
+bool quit_pending = false;
+static bool focus_activities_button = false;
+static uint64_t last_seen_activity_id = 0;
 bool set_focus_to_local = false;
 bool set_focus_to_remote = false;
 bool select_url_inprogress = false;
@@ -119,8 +117,6 @@ namespace Windows
         sprintf(local_file_to_select, "..");
         sprintf(remote_file_to_select, "..");
         sprintf(status_message, "");
-        sprintf(activity_message, "");
-        sprintf(retry_message, "");
         sprintf(local_filter, "");
         sprintf(remote_filter, "");
         // sprintf(txt_http_server_port, "%d", http_server_port);
@@ -462,6 +458,72 @@ namespace Windows
             }
         }
         ImGui::PopStyleVar();
+
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(785);
+        if (focus_activities_button)
+        {
+            ImGui::SetKeyboardFocusHere();
+            focus_activities_button = false;
+        }
+
+        // A new activity blinks the button for a moment, since the dialog no
+        // longer opens by itself when that setting is off.
+        static bool activity_seeded = false;
+        static uint64_t last_known_activity_id = 0;
+        static uint64_t flash_until = 0;
+
+        Activity latest_activity;
+        bool have_activity = Activities::Latest(&latest_activity);
+        if (!activity_seeded)
+        {
+            // Adopt whatever already exists at startup without flashing.
+            activity_seeded = true;
+            if (have_activity)
+                last_known_activity_id = latest_activity.id;
+        }
+        else if (have_activity && latest_activity.id != last_known_activity_id)
+        {
+            flash_until = Util::GetTick() + 2500000; // 2.5 s
+            last_known_activity_id = latest_activity.id;
+        }
+
+        // Pulse for as long as any activity runs, plus a short blink for one
+        // that finished before it was noticed.
+        uint64_t activity_now = Util::GetTick();
+        if (flash_until != 0 && activity_now >= flash_until)
+            flash_until = 0;
+
+        bool activity_running = Activities::AnyRunning();
+        bool pulsing = activity_running || (flash_until != 0 && !show_activities);
+
+        if (pulsing)
+        {
+            bool bright = ((int)(ImGui::GetTime() * 2.0) & 1) == 0;
+            ImVec4 idle = ImGui::GetStyle().Colors[ImGuiCol_Button];
+            ImGui::PushStyleColor(ImGuiCol_Button, bright ? ImVec4(0.85f, 0.45f, 0.15f, idle.w) : idle);
+        }
+
+        if (ImGui::Button(ICON_FA_CLOCK, ImVec2(20, 0)))
+        {
+            show_activities = true;
+        }
+        if (pulsing)
+            ImGui::PopStyleColor();
+
+        if (show_activities)
+        {
+            Activity latest;
+            if (Activities::Latest(&latest))
+                last_seen_activity_id = latest.id;
+        }
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::BeginTooltip();
+            ImGui::Text("%s", lang_strings[STR_ACTIVITIES]);
+            ImGui::EndTooltip();
+        }
 
         ImGui::SameLine();
         ImGui::SetCursorPosX(815);
@@ -1004,7 +1066,6 @@ namespace Windows
             {
                 SetModalMode(false);
                 selected_action = local_browser_selected ? ACTION_LOCAL_PASTE : ACTION_REMOTE_PASTE;
-                file_transfering = true;
                 confirm_transfer_state = 0;
                 dont_prompt_overwrite_cb = dont_prompt_overwrite;
                 ImGui::CloseCurrentPopup();
@@ -1147,7 +1208,6 @@ namespace Windows
                     ime_after_update = AfterExtractRemoteFolderCallback;
                 Dialog::initImeDialog(lang_strings[STR_EXTRACT_LOCATION], extract_zip_folder, 255, OSK_PANEL_TYPE_DEFAULT, 50, 50);
                 gui_mode = GUI_MODE_IME;
-                file_transfering = false;
                 SetModalMode(false);
                 ImGui::CloseCurrentPopup();
             }
@@ -1170,7 +1230,6 @@ namespace Windows
                     ime_after_update = AfterZipFileCallback;
                     Dialog::initImeDialog(lang_strings[STR_ZIP_FILE_PATH], zip_file_path, 383, OSK_PANEL_TYPE_DEFAULT, 50, 50);
                     gui_mode = GUI_MODE_IME;
-                    file_transfering = true;
                     SetModalMode(false);
                     ImGui::CloseCurrentPopup();
                 }
@@ -1187,7 +1246,6 @@ namespace Windows
                 {
                     SetModalMode(false);
                     selected_action = ACTION_UPLOAD;
-                    file_transfering = true;
                     confirm_transfer_state = 0;
                     dont_prompt_overwrite_cb = dont_prompt_overwrite;
                     ImGui::CloseCurrentPopup();
@@ -1203,7 +1261,6 @@ namespace Windows
                 {
                     SetModalMode(false);
                     selected_action = ACTION_DOWNLOAD;
-                    file_transfering = true;
                     confirm_transfer_state = 0;
                     dont_prompt_overwrite_cb = dont_prompt_overwrite;
                     ImGui::CloseCurrentPopup();
@@ -1456,82 +1513,207 @@ namespace Windows
         }
     }
 
-    void ShowProgressDialog()
+    static int RunningActivityCount()
     {
-        if (activity_inprogess)
+        std::vector<Activity> list = Activities::Snapshot();
+        int running = 0;
+        for (size_t i = 0; i < list.size(); i++)
         {
-            ImGuiIO &io = ImGui::GetIO();
-            (void)io;
-            ImGuiStyle *style = &ImGui::GetStyle();
-            ImVec4 *colors = style->Colors;
+            if (list[i].state == ACTIVITY_RUNNING)
+                running++;
+        }
+        return running;
+    }
 
-            SetModalMode(true);
-            ImGui::OpenPopup(lang_strings[STR_PROGRESS]);
+    // Confirmation shown when the user quits while background work is running.
+    void ShowQuitWarningDialog()
+    {
+        if (!quit_pending)
+            return;
 
-            ImGui::SetNextWindowPos(ImVec2(175, 150));
-            ImGui::SetNextWindowSizeConstraints(ImVec2(500, 80), ImVec2(500, 400), NULL, NULL);
-            if (ImGui::BeginPopupModal(lang_strings[STR_PROGRESS], NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar))
+        SetModalMode(true);
+        ImGui::OpenPopup("Quit##quit_warning");
+
+        ImGui::SetNextWindowPos(ImVec2(224, 180));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(400, 80), ImVec2(400, 200), NULL, NULL);
+        if (ImGui::BeginPopupModal("Quit##quit_warning", NULL, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 385);
+            ImGui::TextWrapped("%d background activity is still running.", RunningActivityCount());
+            ImGui::TextWrapped("Quitting now will stop it and may leave a partial file.");
+            ImGui::PopTextWrapPos();
+            ImGui::Separator();
+
+            if (ImGui::Button("Quit anyway##quit_yes", ImVec2(180, 0)))
             {
-                ImVec2 cur_pos = ImGui::GetCursorPos();
-                ImGui::SetCursorPos(cur_pos);
-                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 485);
-                ImGui::Text("%s", activity_message);
-                ImGui::PopTextWrapPos();
-                if (retry_message[0] != '\0')
+                quit_pending = false;
+                done = true;
+                selected_action = ACTION_NONE;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel##quit_no", ImVec2(180, 0)))
+            {
+                quit_pending = false;
+                selected_action = ACTION_NONE;
+                SetModalMode(false);
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::IsWindowAppearing())
+                ImGui::SetItemDefaultFocus();
+
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            {
+                quit_pending = false;
+                selected_action = ACTION_NONE;
+                SetModalMode(false);
+                ImGui::CloseCurrentPopup();
+            }
+
+            ImGui::EndPopup();
+        }
+    }
+
+    void ShowActivitiesDialog()
+    {
+        if (!show_activities)
+            return;
+
+        ImGuiStyle *style = &ImGui::GetStyle();
+        ImVec4 *colors = style->Colors;
+
+        SetModalMode(true);
+        // The popup id carries the translated title, so language changes need
+        // matching ids on both OpenPopup and BeginPopupModal.
+        char activities_id[512];
+        snprintf(activities_id, sizeof(activities_id), "%s##activities", lang_strings[STR_ACTIVITIES]);
+        ImGui::OpenPopup(activities_id);
+
+        ImGui::SetNextWindowPos(ImVec2(64, 60));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(720, 130), ImVec2(720, 430), NULL, NULL);
+        if (ImGui::BeginPopupModal(activities_id, NULL, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            const bool appearing = ImGui::IsWindowAppearing();
+            std::vector<Activity> list = Activities::Snapshot();
+            const uint64_t now = Util::GetTick();
+
+            if (list.empty())
+            {
+                ImGui::TextDisabled("Nothing has run yet.");
+            }
+            else
+            {
+                ImGui::Columns(5, "activities##Columns", true);
+                for (int i = (int) list.size() - 1; i >= 0; i--)
                 {
-                    ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 485);
-                    ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.0f, 1.0f), "%s", retry_message);
-                    ImGui::PopTextWrapPos();
-                }
-                ImGui::SetCursorPosY(cur_pos.y + (retry_message[0] != '\0' ? 85 : 50));
+                    const Activity &item = list[i];
 
-                if (file_transfering)
-                {
-                    static float progress = 0.0f;
-                    static double transfer_speed = 0.0f;
-                    static char progress_text[32];
-                    static timeval cur_tick;
-                    static double tick_delta;
+                    ImGui::SetColumnWidth(-1, 55);
+                    ImGui::Text("%s", Activities::OriginName(item.origin));
 
-                    gettimeofday(&cur_tick, NULL);
-                    tick_delta = ((cur_tick.tv_sec * 1000000 + cur_tick.tv_usec) - prev_tick) * 1.0f / 1000000.0f;
+                    ImGui::NextColumn();
+                    ImGui::SetColumnWidth(-1, 75);
+                    ImGui::Text("%s", Activities::KindName(item.kind));
 
-                    progress = bytes_transfered * 1.0f / (float)bytes_to_download;
-                    transfer_speed = (bytes_transfered * 1.0f / tick_delta) / 1048576.0f;
-
-                    sprintf(progress_text, "%.3f MB/s", transfer_speed);
-                    ImGui::ProgressBar(progress, ImVec2(485, 0), progress_text);
-                }
-
-                ImGui::Separator();
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 175);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5);
-                if (ImGui::Button(lang_strings[STR_CANCEL], ImVec2(150, 0)))
-                {
-                    stop_activity = true;
-                    // Bridge until the activities dialog replaces this one:
-                    // cancel the newest running native activity as well, so
-                    // the tracker-driven workers unwind too.
-                    std::vector<Activity> running = Activities::Snapshot();
-                    for (int i = (int)running.size() - 1; i >= 0; i--)
+                    ImGui::NextColumn();
+                    ImGui::SetColumnWidth(-1, 320);
+                    ImGui::TextWrapped("%s", item.label.c_str());
+                    if (!item.item.empty())
                     {
-                        if (running[i].state == ACTIVITY_RUNNING && running[i].origin == ACTIVITY_NATIVE)
+                        // The item the activity is working on right now.
+                        ImGui::SetWindowFontScale(0.75f);
+                        ImGui::TextDisabled("%s", item.item.c_str());
+                        ImGui::SetWindowFontScale(1.0f);
+                    }
+                    if (!item.message.empty())
+                    {
+                        // Retry/resume notice for the current item.
+                        ImGui::SetWindowFontScale(0.75f);
+                        ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.0f, 1.0f), "%s", item.message.c_str());
+                        ImGui::SetWindowFontScale(1.0f);
+                    }
+                    if (item.state == ACTIVITY_RUNNING && item.total > 0)
+                    {
+                        float fraction = item.done * 1.0f / (float) item.total;
+                        ImGui::ProgressBar(fraction, ImVec2(-1, 6), "");
+                        // Transfer rate under the bar, 3 decimals in MB/s.
+                        if (item.speed > 0)
                         {
-                            Activities::Cancel(running[i].id);
-                            break;
+                            ImGui::SetWindowFontScale(0.75f);
+                            ImGui::TextDisabled("%.3f MB/s", item.speed / 1048576.0);
+                            ImGui::SetWindowFontScale(1.0f);
                         }
                     }
-                    SetModalMode(false);
-                }
-                if (stop_activity)
-                {
-                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 485);
-                    ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", lang_strings[STR_CANCEL_ACTION_MSG]);
-                    ImGui::PopTextWrapPos();
-                }
-                ImGui::EndPopup();
 
+                    ImGui::NextColumn();
+                    ImGui::SetColumnWidth(-1, 120);
+                    ImVec4 color = colors[ImGuiCol_Text];
+                    if (item.state == ACTIVITY_RUNNING)
+                        color = ImVec4(0.85f, 0.73f, 0.49f, 1.0f);
+                    else if (item.state == ACTIVITY_FAILED)
+                        color = ImVec4(0.95f, 0.30f, 0.30f, 1.0f);
+                    else if (item.state == ACTIVITY_PARTIAL)
+                        color = ImVec4(0.95f, 0.62f, 0.20f, 1.0f);
+                    else if (item.state == ACTIVITY_DONE)
+                        color = ImVec4(0.34f, 0.65f, 0.29f, 1.0f);
+                    if (item.state == ACTIVITY_CANCELLED && item.items_total > 0)
+                        ImGui::TextColored(color, "%s %u/%u", Activities::StateName(item.state), item.items_done, item.items_total);
+                    else
+                        ImGui::TextColored(color, "%s", Activities::StateName(item.state));
+                    if (item.state == ACTIVITY_RUNNING && item.cancellable)
+                    {
+                        ImGui::PushID((int) item.id);
+                        if (item.cancel)
+                        {
+                            // Requested; waiting for the worker to notice.
+                            ImGui::TextDisabled("%s", lang_strings[STR_CANCELLING]);
+                        }
+                        else if (ImGui::SmallButton(lang_strings[STR_CANCEL]))
+                        {
+                            Activities::Cancel(item.id);
+                        }
+                        ImGui::PopID();
+                    }
+
+                    ImGui::NextColumn();
+                    ImGui::SetColumnWidth(-1, 55);
+                    ImGui::Text("%.0fs", ((item.finished > 0 ? item.finished : now) - item.started) / 1000000.0);
+                    ImGui::NextColumn();
+                    ImGui::Separator();
+                }
+                ImGui::Columns(1);
             }
+
+            // Two 190 px buttons with a gap, centred in the 720 px window.
+            ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 390.0f) * 0.5f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5);
+            char clear_id[512];
+            snprintf(clear_id, sizeof(clear_id), "%s##activities_clear", lang_strings[STR_CLEAR_COMPLETED]);
+            if (ImGui::Button(clear_id, ImVec2(190, 0)))
+            {
+                Activities::ClearFinished();
+            }
+            ImGui::SameLine();
+            if (appearing)
+                ImGui::SetKeyboardFocusHere();
+            char close_id[512];
+            snprintf(close_id, sizeof(close_id), "%s##activities_close", lang_strings[STR_CLOSE]);
+            if (ImGui::Button(close_id, ImVec2(190, 0)))
+            {
+                show_activities = false;
+                SetModalMode(false);
+                ImGui::CloseCurrentPopup();
+            }
+            if (appearing)
+                ImGui::SetItemDefaultFocus();
+
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            {
+                show_activities = false;
+                SetModalMode(false);
+                ImGui::CloseCurrentPopup();
+            }
+
+            ImGui::EndPopup();
         }
     }
 
@@ -1763,6 +1945,13 @@ namespace Windows
                 ImGui::SameLine();
                 ImGui::SetCursorPosX(375);
                 ImGui::Checkbox("##show_hidden_files", &show_hidden_files);
+                ImGui::Separator();
+
+                ImGui::SetCursorPosX(posX + 5);
+                ImGui::Text("%s", lang_strings[STR_SHOW_ACTIVITIES_DIALOG]);
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(375);
+                ImGui::Checkbox("##show_activity_dialog", &show_activity_dialog);
                 ImGui::Separator();
 
                 ImGui::SetCursorPosX(posX + 5);
@@ -2000,10 +2189,23 @@ namespace Windows
             BrowserPanel();
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3);
             StatusPanel();
-            ShowProgressDialog();
             ShowActionsDialog();
             ShowEditorDialog();
             ShowSettingsDialog();
+
+            // Surface a new activity instead of the old progress dialog.
+            static uint64_t last_activity_id = 0;
+            Activity newest;
+            if (Activities::Latest(&newest) && newest.id != last_activity_id)
+            {
+                last_activity_id = newest.id;
+                // Web-initiated work is surfaced in the web UI only.
+                if (show_activity_dialog && newest.origin != ACTIVITY_WEB)
+                    show_activities = true;
+            }
+
+            ShowActivitiesDialog();
+            ShowQuitWarningDialog();
             ShowImageDialog();
             ShowPackageInfoDialog();
 
@@ -2012,7 +2214,14 @@ namespace Windows
             bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
             if (!paused && !popup_open && browser_was_selected && !browser_selected)
             {
-                set_focus_to_connect = true;
+                // Leaving a browser pane moves focus to whichever button
+                // matters: the activity one after unseen work, else Connect.
+                Activity latest;
+                bool unseen = Activities::Latest(&latest) && latest.id != last_seen_activity_id;
+                if (unseen)
+                    focus_activities_button = true;
+                else
+                    set_focus_to_connect = true;
             }
             browser_was_selected = browser_selected;
         }
@@ -2063,16 +2272,10 @@ namespace Windows
             }
             break;
         case ACTION_DELETE_LOCAL:
-            activity_inprogess = true;
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
             selected_action = ACTION_NONE;
             Actions::DeleteSelectedLocalFiles();
             break;
         case ACTION_DELETE_REMOTE:
-            activity_inprogess = true;
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
             selected_action = ACTION_NONE;
             Actions::DeleteSelectedRemotesFiles();
             break;
@@ -2080,9 +2283,6 @@ namespace Windows
             sprintf(status_message, "%s", "");
             if (dont_prompt_overwrite || (!dont_prompt_overwrite && confirm_transfer_state == 1))
             {
-                activity_inprogess = true;
-                sprintf(activity_message, "%s", "");
-                stop_activity = false;
                 Actions::UploadFiles();
                 confirm_transfer_state = -1;
                 selected_action = ACTION_NONE;
@@ -2092,9 +2292,6 @@ namespace Windows
             sprintf(status_message, "%s", "");
             if (dont_prompt_overwrite || (!dont_prompt_overwrite && confirm_transfer_state == 1))
             {
-                activity_inprogess = true;
-                sprintf(activity_message, "%s", "");
-                stop_activity = false;
                 Actions::DownloadFiles();
                 confirm_transfer_state = -1;
                 selected_action = ACTION_NONE;
@@ -2102,28 +2299,16 @@ namespace Windows
             break;
         case ACTION_EXTRACT_LOCAL_ZIP:
             sprintf(status_message, "%s", "");
-            activity_inprogess = true;
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
-            file_transfering = true;
             selected_action = ACTION_NONE;
             Actions::ExtractLocalZips();
             break;
         case ACTION_EXTRACT_REMOTE_ZIP:
             sprintf(status_message, "%s", "");
-            activity_inprogess = true;
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
-            file_transfering = true;
             selected_action = ACTION_NONE;
             Actions::ExtractRemoteZips();
             break;
         case ACTION_CREATE_LOCAL_ZIP:
             sprintf(status_message, "%s", "");
-            activity_inprogess = true;
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
-            file_transfering = true;
             selected_action = ACTION_NONE;
             Actions::MakeLocalZip();
             break;
@@ -2196,26 +2381,22 @@ namespace Windows
             Actions::Disconnect();
             break;
         case ACTION_DISCONNECT_AND_EXIT:
-            /* Actions::Disconnect();
-            HttpServer::Stop();
-            GDriveClient::StopRefreshToken();
-            */
-            done = true;
+            if (Activities::AnyRunning())
+            {
+                quit_pending = true;
+            }
+            else
+            {
+                done = true;
+            }
             break;
         case ACTION_INSTALL_REMOTE_PKG:
             sprintf(status_message, "%s", "");
-            activity_inprogess = true;
-            file_transfering = true;
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
             Actions::InstallRemotePkgs();
             selected_action = ACTION_NONE;
             break;
         case ACTION_INSTALL_LOCAL_PKG:
-            activity_inprogess = true;
             sprintf(status_message, "%s", "");
-            sprintf(activity_message, "%s", "");
-            stop_activity = false;
             Actions::InstallLocalPkgs();
             selected_action = ACTION_NONE;
             break;
@@ -2243,41 +2424,25 @@ namespace Windows
             break;
         case ACTION_LOCAL_PASTE:
             sprintf(status_message, "%s", "");
-            sprintf(activity_message, "%s", "");
             if (dont_prompt_overwrite || (!dont_prompt_overwrite && confirm_transfer_state == 1))
             {
-                activity_inprogess = true;
-                sprintf(activity_message, "%s", "");
-                stop_activity = false;
                 confirm_transfer_state = -1;
                 if (paste_action == ACTION_LOCAL_CUT)
                     Actions::MoveLocalFiles();
                 else if (paste_action == ACTION_LOCAL_COPY)
                     Actions::CopyLocalFiles();
-                else
-                {
-                    activity_inprogess = false;
-                }
                 selected_action = ACTION_NONE;
             }
             break;
         case ACTION_REMOTE_PASTE:
             sprintf(status_message, "%s", "");
-            sprintf(activity_message, "%s", "");
             if (dont_prompt_overwrite || (!dont_prompt_overwrite && confirm_transfer_state == 1))
             {
-                activity_inprogess = true;
-                sprintf(activity_message, "%s", "");
-                stop_activity = false;
                 confirm_transfer_state = -1;
                 if (paste_action == ACTION_REMOTE_CUT)
                     Actions::MoveRemoteFiles();
                 else if (paste_action == ACTION_REMOTE_COPY)
                     Actions::CopyRemoteFiles();
-                else
-                {
-                    activity_inprogess = false;
-                }
                 selected_action = ACTION_NONE;
             }
             break;

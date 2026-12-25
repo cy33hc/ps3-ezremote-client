@@ -35,21 +35,17 @@ namespace ZipUtil
 
     void callback_zip(zip_t *zf, double progress, void *client_data)
     {
-        if (client_data != nullptr)
-        {
-            int64_t *bytes_transfered = (int64_t *)client_data;
-            *bytes_transfered = progress * 100000;
-            // The compress progress callback reports a 0..1 fraction scaled
-            // to the same 100000 unit ZipAddPath uses as the total.
-            Activities::ProgressCurrent((uint64_t)(*bytes_transfered), 100000);
-        }
+        (void)zf;
+        (void)client_data;
+        // The compress progress callback reports a 0..1 fraction scaled to the
+        // same 100000 unit the tracker progress bar uses.
+        Activities::ProgressCurrent((uint64_t)(progress * 100000), 100000);
     }
 
     void callback_7zip(const char *fileName, unsigned long fileSize, unsigned fileNum, unsigned numFiles)
     {
         char message[256];
         snprintf(message, sizeof(message), "%s %s (%d/%d): %s", lang_strings[STR_EXTRACTING], filename_extracted, fileNum, numFiles, fileName);
-        sprintf(activity_message, "%s", message);
         Activities::MessageCurrent(message);
     }
 
@@ -98,8 +94,7 @@ namespace ZipUtil
 
     int ZipAddPath(zip_t *zf, const std::string &path, int filename_start)
     {
-        bytes_to_download = 100000;
-        zip_register_progress_callback_with_state(zf, 0.001f, callback_zip, nullptr, &bytes_transfered);
+        zip_register_progress_callback_with_state(zf, 0.001f, callback_zip, nullptr, nullptr);
 
         DIR *dfd = opendir(path.c_str());
         if (dfd != NULL)
@@ -129,7 +124,6 @@ namespace ZipUtil
                     else
                     {
                         Activities::ItemCurrent(new_path);
-                        sprintf(activity_message, "%s %s", lang_strings[STR_COMPRESSING], new_path);
                         ret = ZipAddFile(zf, new_path, filename_start);
                     }
 
@@ -149,7 +143,6 @@ namespace ZipUtil
         else
         {
             Activities::ItemCurrent(path);
-            sprintf(activity_message, "%s %s", lang_strings[STR_COMPRESSING], path.c_str());
             return ZipAddFile(zf, path, filename_start);
         }
 
@@ -218,7 +211,7 @@ namespace ZipUtil
     /*
      * Extract to a file descriptor
      */
-    int extract2fd(struct archive *a, const std::string &pathname, int fd)
+    int extract2fd(struct archive *a, const std::string &pathname, int fd, uint64_t total_size)
     {
         int write_len;
         uint32_t current_progress = 0;
@@ -243,8 +236,7 @@ namespace ZipUtil
                 return 0;
             }
             current_progress += len;
-            bytes_transfered = current_progress;
-            Activities::ProgressCurrent((uint64_t)current_progress, (uint64_t)bytes_to_download);
+            Activities::ProgressCurrent((uint64_t)current_progress, total_size);
 
             write_len = FS::Write(fd, buffer, len);
             if (write_len != len)
@@ -283,14 +275,14 @@ namespace ZipUtil
             return;
         }
 
-        bytes_to_download = archive_entry_size(e);
+        uint64_t total_size = (uint64_t)archive_entry_size(e);
         if ((fd = FS::Create(path.c_str())) < 0)
         {
             sprintf(status_message, "error open('%s')", path.c_str());
             return;
         }
 
-        extract2fd(a, path, fd);
+        extract2fd(a, path, fd, total_size);
 
         /* set access and modification time */
         FS::Close(fd);
@@ -336,10 +328,6 @@ namespace ZipUtil
         else
         {
             Activities::ItemCurrent(pathname);
-            snprintf(activity_message, 255, "%s: %s", lang_strings[STR_EXTRACTING], pathname);
-            bytes_transfered = 0;
-            prev_tick = Util::GetTick();
-
             extract_file(a, e, realpathname);
         }
 

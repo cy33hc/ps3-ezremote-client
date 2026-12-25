@@ -215,11 +215,14 @@ std::vector<DirEntry> WebDAVClient::ListDir(const std::string &path)
 
 int WebDAVClient::Put(const std::string &inputfile, const std::string &path, uint64_t offset)
 {
-    size_t bytes_remaining = FS::GetSize(inputfile);
-    bytes_transfered = 0;
-    prev_tick = Util::GetTick();
+    int64_t upload_total = FS::GetSize(inputfile);
+    if (upload_total > 0)
+    {
+        SetTotalBytes((uint64_t)upload_total);
+        ResetTransferredBytes();
+    }
 
-    client->SetProgressFnCallback(&bytes_transfered, UploadProgressCallback);
+    client->SetProgressFnCallback(static_cast<RemoteClient *>(this), UploadProgressCallback);
     std::string encode_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
     long status;
 

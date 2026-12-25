@@ -481,7 +481,7 @@ namespace FS
                 }
                 else
                 {
-                    snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DELETING], new_path);
+                    Activities::ItemCurrent(new_path);
                     int ret = remove(new_path);
                     if (ret < 0)
                     {
@@ -503,7 +503,6 @@ namespace FS
                 sprintf(status_message, "%s %s", lang_strings[STR_FAIL_DEL_DIR_MSG], path.c_str());
                 return ret;
             }
-            snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DELETED], path.c_str());
         }
         else
         {
@@ -513,7 +512,6 @@ namespace FS
                 sprintf(status_message, "%s %s", lang_strings[STR_FAIL_DEL_FILE_MSG], path.c_str());
                 return ret;
             }
-            snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DELETED], path.c_str());
         }
 
         return 1;
@@ -561,7 +559,7 @@ namespace FS
             return false;
         }
 
-        bytes_to_download = file_stat.st_size;
+        uint64_t total_size = (uint64_t)file_stat.st_size;
 
         int dest = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (dest < 0)
@@ -570,14 +568,19 @@ namespace FS
             return false;
         }
 
-        bytes_transfered = 0;
-        prev_tick = Util::GetTick();
-        const size_t buf_size = 0x10000;
+        uint64_t copied = 0;
+        const size_t buf_size = 0x40000;
         unsigned char *buf = new unsigned char[buf_size];
 
         bool ok = true;
-        while (bytes_transfered < bytes_to_download)
+        while (copied < total_size)
         {
+            if (Activities::Stopped())
+            {
+                ok = false;
+                break;
+            }
+
             int bytes_read = Read(src, buf, (uint32_t)buf_size);
             if (bytes_read <= 0)
             {
@@ -592,8 +595,8 @@ namespace FS
                 break;
             }
 
-            bytes_transfered += bytes_read;
-            Activities::ProgressCurrent((uint64_t)bytes_transfered, (uint64_t)bytes_to_download);
+            copied += (uint64_t)bytes_read;
+            Activities::ProgressCurrent(copied, total_size);
         }
 
         delete[] buf;

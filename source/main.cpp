@@ -20,6 +20,7 @@
 #include "config.h"
 #include "gui.h"
 #include "lang.h"
+#include "activity.h"
 #include "server/http_server.h"
 #include "util.h"
 
@@ -104,6 +105,7 @@ void InitImgui()
 		0xF0F6, 0xF0F6, // properties
 		0xF112, 0xF112, // cancel
 		0xF0DA, 0xF0DA, // arrow right
+		0xF017, 0xF017, // clock
 		0x0031, 0x0031, // 1
 		0x004C, 0x004C, // L
 		0x0052, 0x0052, // R
@@ -284,6 +286,10 @@ int main()
 
 	// Cleanup
 	HttpServer::Stop();
+	Activities::Shutdown();
+	// Give cancellable workers a moment to notice and unwind.
+	for (int i = 0; i < 50 && Activities::AnyRunning(); i++)
+		usleep(100000);
 	ImGui_ImplTiny3D_Shutdown();
 	ImGui::DestroyContext();
 	netDeinitialize();

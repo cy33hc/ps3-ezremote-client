@@ -32,20 +32,30 @@ int BaseClient::SocketOptCallback(void* ptr, int fd, uint32_t socktype)
 int BaseClient::DownloadProgressCallback(void* ptr, double dTotalToDownload, double dNowDownloaded, double dTotalToUpload, double dNowUploaded)
 {
     CHTTPClient::ProgressFnStruct *progress_data = (CHTTPClient::ProgressFnStruct*) ptr;
-    int64_t *bytes_transfered = (int64_t *) progress_data->pOwner;
-	*bytes_transfered = dNowDownloaded;
-    // The HTTP client library reports the transfer total itself, so the
-    // activity tracker gets an exact progress pair without the legacy globals.
-    Activities::ProgressCurrent((uint64_t)dNowDownloaded, (uint64_t)dTotalToDownload);
+    // A null owner marks a range request whose progress must not be
+    // mistaken for the main transfer's progress.
+    if (progress_data == nullptr || progress_data->pOwner == nullptr)
+        return 0;
+
+    // pOwner is the client instance (RemoteClient), so two concurrent
+    // transfers on pooled connections cannot overwrite each other's counters.
+    RemoteClient *client = static_cast<RemoteClient *>(progress_data->pOwner);
+    client->SetTransferredBytes((uint64_t)dNowDownloaded);
+    client->SetTotalBytes((uint64_t)dTotalToDownload);
+    Activities::ProgressCurrent(client->TransferredBytes(), client->TotalBytes());
     return 0;
 }
 
 int BaseClient::UploadProgressCallback(void* ptr, double dTotalToDownload, double dNowDownloaded, double dTotalToUpload, double dNowUploaded)
 {
     CHTTPClient::ProgressFnStruct *progress_data = (CHTTPClient::ProgressFnStruct*) ptr;
-    int64_t *bytes_transfered = (int64_t *) progress_data->pOwner;
-    *bytes_transfered = dNowUploaded;
-    Activities::ProgressCurrent((uint64_t)dNowUploaded, (uint64_t)dTotalToUpload);
+    if (progress_data == nullptr || progress_data->pOwner == nullptr)
+        return 0;
+
+    RemoteClient *client = static_cast<RemoteClient *>(progress_data->pOwner);
+    client->SetTransferredBytes((uint64_t)dNowUploaded);
+    client->SetTotalBytes((uint64_t)dTotalToUpload);
+    Activities::ProgressCurrent(client->TransferredBytes(), client->TotalBytes());
     return 0;
 }
 
@@ -155,16 +165,17 @@ bool BaseClient::SupportsRange(const std::string &path)
 int BaseClient::Get(const std::string &outputfile, const std::string &path, uint64_t offset)
 {
     long status;
-    bytes_transfered = 0;
-    prev_tick = Util::GetTick();
 
-    if (!Size(path, &bytes_to_download))
+    int64_t transfer_total = 0;
+    if (!Size(path, &transfer_total))
     {
         sprintf(this->response, "%s", lang_strings[STR_FAIL_DOWNLOAD_MSG]);
         return 0;
     }
+    SetTotalBytes((uint64_t)transfer_total);
+    ResetTransferredBytes();
 
-    client->SetProgressFnCallback(&bytes_transfered, DownloadProgressCallback);
+    client->SetProgressFnCallback(static_cast<RemoteClient *>(this), DownloadProgressCallback);
     std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
 
     if (!client->DownloadFile(outputfile, encoded_url, status, offset))
@@ -261,9 +272,9 @@ int BaseClient::GetRange(const std::string &path, void *buffer, uint64_t size, u
     sink.written = 0;
 
     // Keep any progress callback previously installed by Get() on this
-    // (possibly pooled) client from writing chunk progress into the global
-    // bytes_transfered while this range request runs.
-    client->SetProgressFnCallback(&range_progress_sink, DownloadProgressCallback);
+    // (possibly pooled) client from reporting range chunks as transfer
+    // progress: a null owner tells the callback to ignore them.
+    client->SetProgressFnCallback(nullptr, DownloadProgressCallback);
 
     std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
     if (!client->Get(encoded_url, headers, res, (void *)RangeBufferWriteCallback, &sink))
@@ -309,9 +320,9 @@ int BaseClient::GetRangeStreamUrl(const std::string &url, void *ctx, uint64_t of
     sink.received = 0;
 
     // Keep any progress callback previously installed by Get() on this
-    // (possibly pooled) client from writing chunk progress into the global
-    // bytes_transfered while this range request runs.
-    client->SetProgressFnCallback(&range_progress_sink, DownloadProgressCallback);
+    // (possibly pooled) client from reporting range chunks as transfer
+    // progress: a null owner tells the callback to ignore them.
+    client->SetProgressFnCallback(nullptr, DownloadProgressCallback);
 
     if (!client->Get(url, headers, res, (void *)RangeStreamWriteCallback, &sink))
     {

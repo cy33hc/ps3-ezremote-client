@@ -13,9 +13,7 @@
 
 extern int view_mode;
 extern bool handle_updates;
-extern int64_t bytes_transfered;
-extern int64_t bytes_to_download;
-extern uint64_t prev_tick;;
+
 extern std::vector<DirEntry> local_files;
 extern std::vector<DirEntry> remote_files;
 extern std::set<DirEntry> multi_selected_local_files;
@@ -31,17 +29,12 @@ extern char local_file_to_select[];
 extern char remote_file_to_select[];
 extern char local_filter[];
 extern char remote_filter[];
-extern char activity_message[];
-extern char retry_message[];
 extern char confirm_message[];
-extern bool activity_inprogess;
-extern bool stop_activity;
 extern int confirm_state;
 extern int confirm_kind;
 extern bool dont_prompt_overwrite;
 extern int overwrite_type;
 extern ACTIONS action_to_take;
-extern bool file_transfering;
 extern char extract_zip_folder[];
 extern char zip_file_path[];
 extern std::vector<std::string> edit_buffer;

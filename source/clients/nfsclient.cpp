@@ -199,7 +199,6 @@ int NfsClient::Rmdir(const std::string &path, bool recursive)
 		else
 		{
 			Activities::ItemCurrent(list[i].path);
-			sprintf(activity_message, "%s %s\n", lang_strings[STR_DELETING], list[i].path.c_str());
 			ret = Delete(list[i].path);
 			if (ret == 0)
 			{
@@ -226,12 +225,13 @@ int NfsClient::Rmdir(const std::string &path, bool recursive)
 
 int NfsClient::Get(const std::string &outputfile, const std::string &ppath, uint64_t offset)
 {
-	if (!Size(ppath.c_str(), &bytes_to_download))
+	int64_t transfer_total = 0;
+	if (!Size(ppath.c_str(), &transfer_total))
 	{
 		sprintf(response, "%s", nfs_get_error(nfs));
 		return 0;
 	}
-	SetTotalBytes((uint64_t)bytes_to_download);
+	SetTotalBytes((uint64_t)transfer_total);
 	ResetTransferredBytes();
 
 	struct nfsfh *nfsfh = nullptr;
@@ -274,8 +274,6 @@ int NfsClient::Get(const std::string &outputfile, const std::string &ppath, uint
 
 	void *buff = malloc(BUF_SIZE);
 	int count = 0;
-	bytes_transfered = 0;
-	prev_tick = Util::GetTick();
 	while (!Activities::Stopped() && (count = nfs_read(nfs, nfsfh, BUF_SIZE, buff)) > 0)
 	{
 		if (count < 0)
@@ -287,7 +285,6 @@ int NfsClient::Get(const std::string &outputfile, const std::string &ppath, uint
 			return 0;
 		}
 		FS::Write(out, buff, count);
-		bytes_transfered += count;
 		AddTransferredBytes((uint64_t)count);
 		Activities::ProgressCurrent(TransferredBytes(), TotalBytes());
 	}
@@ -426,13 +423,13 @@ bool NfsClient::FileExists(const std::string &ppath)
  */
 int NfsClient::Put(const std::string &inputfile, const std::string &ppath, uint64_t offset)
 {
-	bytes_to_download = FS::GetSize(inputfile);
-	if (bytes_to_download < 0)
+	int64_t transfer_total = FS::GetSize(inputfile);
+	if (transfer_total < 0)
 	{
 		sprintf(response, "%s", lang_strings[STR_FAILED]);
 		return 0;
 	}
-	SetTotalBytes((uint64_t)bytes_to_download);
+	SetTotalBytes((uint64_t)transfer_total);
 	ResetTransferredBytes();
 
 	int in = FS::OpenRead(inputfile);
@@ -459,8 +456,6 @@ int NfsClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 
 	void* buff = malloc(BUF_SIZE);
 	uint64_t count = 0;
-	bytes_transfered = 0;
-	prev_tick = Util::GetTick();
 	while (!Activities::Stopped() && (count = FS::Read(in, buff, BUF_SIZE)) > 0)
 	{
 		if (count < 0)
@@ -481,7 +476,6 @@ int NfsClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 			free(buff);
 			return 0;
 		}
-		bytes_transfered += count;
 		AddTransferredBytes(count);
 		Activities::ProgressCurrent(TransferredBytes(), TotalBytes());
 	}

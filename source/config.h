@@ -35,6 +35,7 @@
 #define CONFIG_GLOBAL "Global"
 
 #define CONFIG_SHOW_HIDDEN_FILES "show_hidden_files"
+#define CONFIG_SHOW_ACTIVITY_DIALOG "show_activity_dialog"
 #define CONFIG_PS3_ACCOUNT "ps3_account"
 
 #define CONFIG_REMOTE_SERVER_NAME "remote_server_name"
@@ -138,6 +139,7 @@ extern unsigned char cipher_iv[16];
 extern bool show_hidden_files;
 extern char temp_folder[256];
 extern bool show_hidden_files;
+extern bool show_activity_dialog;
 extern std::map<std::string, PS3Account> ps3_accounts;
 extern PS3Account *selected_ps3account;
 

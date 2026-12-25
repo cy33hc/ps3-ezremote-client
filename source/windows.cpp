@@ -183,6 +183,21 @@ namespace Windows
         {
             selected_action = ACTION_DISCONNECT_AND_EXIT;
         }
+
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR2) && !paused)
+        {
+            if (selected_browser & LOCAL_BROWSER)
+            {
+                selected_action = ACTION_REFRESH_LOCAL_FILES;
+            }
+            else if (selected_browser & REMOTE_BROWSER)
+            {
+                if (remoteclient != nullptr && remote_files.size() > 0)
+                {
+                    selected_action = ACTION_REFRESH_REMOTE_FILES;
+                }
+            }
+        }
     }
 
     void SetModalMode(bool modal)

@@ -5,6 +5,7 @@
 #include <sys/time.h>
 #include "clients/remote_client.h"
 #include "actions.h"
+#include "activity.h"
 #include "config.h"
 #include "fs.h"
 #include "gui.h"
@@ -1508,6 +1509,18 @@ namespace Windows
                 if (ImGui::Button(lang_strings[STR_CANCEL], ImVec2(150, 0)))
                 {
                     stop_activity = true;
+                    // Bridge until the activities dialog replaces this one:
+                    // cancel the newest running native activity as well, so
+                    // the tracker-driven workers unwind too.
+                    std::vector<Activity> running = Activities::Snapshot();
+                    for (int i = (int)running.size() - 1; i >= 0; i--)
+                    {
+                        if (running[i].state == ACTIVITY_RUNNING && running[i].origin == ACTIVITY_NATIVE)
+                        {
+                            Activities::Cancel(running[i].id);
+                            break;
+                        }
+                    }
                     SetModalMode(false);
                 }
                 if (stop_activity)

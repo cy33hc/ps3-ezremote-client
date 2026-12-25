@@ -13,6 +13,7 @@ extern "C" {
 #include <atomic>
 #include <lexbor/html/parser.h>
 #include <lexbor/dom/interfaces/element.h>
+#include "activity.h"
 #include "clients/apache.h"
 #include "clients/archiveorg.h"
 #include "clients/ftpclient.h"
@@ -55,6 +56,23 @@ extern "C" {
 
 namespace Actions
 {
+    // Per-operation inputs for transfer threads, so a second operation
+    // started while the first runs cannot overwrite the shared selection
+    // the worker is still iterating.
+    struct TransferJob
+    {
+        std::vector<DirEntry> files;
+        std::string target;
+    };
+
+    // Per-operation inputs for archive jobs, so two extract/compress
+    // operations cannot overwrite each other's destination.
+    struct ArchiveJob
+    {
+        std::vector<DirEntry> files;
+        std::string target;
+    };
+
     // Worker-thread connection guard. Action helpers read
     // RemotePool::CurrentClient(), so a disconnect cannot invalidate the
     // client while a background operation is running.
@@ -85,6 +103,9 @@ namespace Actions
         uint64_t total_landed; // bytes written to the part file so far
         uint64_t landed[MAX_PARALLEL_DOWNLOAD_THREADS]; // bytes landed per partition
         char error[256];  // first failure reason, for the status message
+        // Activity of the download thread that owns this job; the worker and
+        // writer threads report to it instead of their (unset) thread-local.
+        uint64_t activity_id;
         int fd;           // shared part-file descriptor, opened by the caller
         int state_file;   // shared progress sidecar descriptor, -1 when unavailable
     };
@@ -175,6 +196,12 @@ namespace Actions
     static int FtpCallback(int64_t xfered, void *arg)
     {
         bytes_transfered = xfered;
+        if (arg != nullptr)
+        {
+            RemoteClient *client = static_cast<RemoteClient *>(arg);
+            client->SetTransferredBytes((uint64_t)xfered);
+            Activities::ProgressCurrent(client->TransferredBytes(), client->TotalBytes());
+        }
         return 1;
     }
 
@@ -401,6 +428,7 @@ namespace Actions
 
     void *DeleteSelectedLocalFilesThread(void *argp)
     {
+        Activities::Guard activity(ACTIVITY_DELETE, STR_DELETING, ACTIVITY_NATIVE, ACTIVITY_LOCAL);
         std::vector<DirEntry> files;
         if (multi_selected_local_files.size() > 0)
             std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(files));
@@ -409,6 +437,7 @@ namespace Actions
 
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
+            Activities::ItemCurrent(it->path);
             FS::RmRecursive(it->path);
         }
         activity_inprogess = false;
@@ -430,6 +459,7 @@ namespace Actions
 
     void *DeleteSelectedRemotesFilesThread(void *argp)
     {
+        Activities::Guard activity(ACTIVITY_DELETE, STR_DELETING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -448,6 +478,7 @@ namespace Actions
 
             for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
             {
+                Activities::ItemCurrent(it->path);
                 if (it->isDir)
                     RemotePool::CurrentClient()->Rmdir(it->path, true);
                 else
@@ -488,19 +519,49 @@ namespace Actions
 
     static void SetRetryMessage(int retry, int total_retries)
     {
-        snprintf(retry_message, 256, "%s (%d/%d)", lang_strings[STR_RETRYING], retry, total_retries);
+        char message[256];
+        snprintf(message, sizeof(message), "%s (%d/%d)", lang_strings[STR_RETRYING], retry, total_retries);
+        snprintf(retry_message, 256, "%s", message);
+        Activities::MessageCurrent(message);
+    }
+
+    // Retry backoff in 100 ms slices, so a cancel request ends the wait
+    // immediately instead of after the full sleep. Returns false when the
+    // activity should stop, true when the whole interval elapsed.
+    static bool SleepUnlessStopped(uint64_t microseconds)
+    {
+        while (microseconds > 0)
+        {
+            if (Activities::Stopped())
+                return false;
+            uint64_t slice = MIN((uint64_t)100000, microseconds);
+            sysUsleep((uint32_t)slice);
+            microseconds -= slice;
+        }
+        return true;
     }
 
     static void SetResumeMessage(uint64_t downloaded)
     {
+        char message[256];
         if (downloaded >= 1024ull * 1024ull * 1024ull)
-            snprintf(retry_message, 256, "%s (%.2f GB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / (1024.0 * 1024.0 * 1024.0));
+            snprintf(message, sizeof(message), "%s (%.2f GB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / (1024.0 * 1024.0 * 1024.0));
         else if (downloaded >= 1024ull * 1024ull)
-            snprintf(retry_message, 256, "%s (%.2f MB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / (1024.0 * 1024.0));
+            snprintf(message, sizeof(message), "%s (%.2f MB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / (1024.0 * 1024.0));
         else if (downloaded >= 1024ull)
-            snprintf(retry_message, 256, "%s (%.2f KB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / 1024.0);
+            snprintf(message, sizeof(message), "%s (%.2f KB)", lang_strings[STR_RESUMING_DOWNLOAD], downloaded / 1024.0);
         else
-            snprintf(retry_message, 256, "%s (%llu B)", lang_strings[STR_RESUMING_DOWNLOAD], (unsigned long long)downloaded);
+            snprintf(message, sizeof(message), "%s (%llu B)", lang_strings[STR_RESUMING_DOWNLOAD], (unsigned long long)downloaded);
+        snprintf(retry_message, 256, "%s", message);
+        Activities::MessageCurrent(message);
+    }
+
+    // True when the job should stop: process shutdown or the user cancelled
+    // the job's activity. Worker threads do not own the activity, so the id
+    // is captured by the job instead of using the thread-local Stopped().
+    static bool ParallelStopped(const ParallelJob *job)
+    {
+        return Activities::ShutdownRequested() || Activities::IsCancelled(job->activity_id);
     }
 
     // Downloads into "<dest>.part" and resumes from its current size when a
@@ -527,11 +588,14 @@ namespace Actions
         if (existing_part > 0 && (uint64_t)existing_part < total_size)
             SetResumeMessage((uint64_t)existing_part);
         else
+        {
             retry_message[0] = '\0';
+            Activities::MessageCurrent("");
+        }
 
         for (int attempt = 0; attempt < attempts; attempt++)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 return 0;
 
             int64_t existing = FS::GetSize(part);
@@ -548,6 +612,7 @@ namespace Actions
             {
                 int ret = FS::Move(part, dest_path) ? 1 : 0;
                 retry_message[0] = '\0';
+                Activities::MessageCurrent("");
                 return ret;
             }
 
@@ -558,16 +623,17 @@ namespace Actions
             {
                 int ret = FS::Move(part, dest_path) ? 1 : 0;
                 retry_message[0] = '\0';
+                Activities::MessageCurrent("");
                 return ret;
             }
 
-            if (stop_activity)
+            if (Activities::Stopped())
                 return 0;
 
             if (attempt + 1 < attempts)
             {
                 SetRetryMessage(attempt + 1, remote_settings->transfer_retries);
-                sysUsleep(1000000);
+                SleepUnlessStopped(1000000);
             }
         }
 
@@ -593,12 +659,19 @@ namespace Actions
         parallel_abort = true;
     }
 
-    static void ParallelProgressAdd(uint64_t bytes)
+    // Feeds the job's activity with the aggregate landed count, so the UI
+    // shows one progress bar for the whole file instead of per-worker counts.
+    static void ParallelProgressAdd(const ParallelJob *job, uint64_t bytes)
     {
         pthread_mutex_lock(&parallel_mutex);
         parallel_progress += bytes;
         bytes_transfered = (int64_t)parallel_progress;
         pthread_mutex_unlock(&parallel_mutex);
+
+        if (job->activity_id != 0)
+            Activities::Progress(job->activity_id, job->total_landed, job->total_size);
+        else
+            Activities::ProgressCurrent(job->total_landed, job->total_size);
     }
 
     static char *ParallelTakeBuffer()
@@ -634,11 +707,17 @@ namespace Actions
         parallel_threads_running.fetch_sub(1);
     }
 
-    static void ParallelSetRetryMessage(int retry, int total_retries)
+    static void ParallelSetRetryMessage(const ParallelJob *job, int retry, int total_retries)
     {
+        char message[256];
+        snprintf(message, sizeof(message), "%s (%d/%d)", lang_strings[STR_RETRYING], retry, total_retries);
         pthread_mutex_lock(&parallel_mutex);
-        SetRetryMessage(retry, total_retries);
+        snprintf(retry_message, 256, "%s", message);
         pthread_mutex_unlock(&parallel_mutex);
+        if (job->activity_id != 0)
+            Activities::Message(job->activity_id, message);
+        else
+            Activities::MessageCurrent(message);
     }
 
     // FTP data connections fire the client's transfer callback every
@@ -767,14 +846,14 @@ namespace Actions
         // Poll with a short sleep instead of a condition variable: pte's
         // condvar uses a single wakeup token (baton) scheme that loses
         // wakeups when several threads wait on the cond.
-        while (parallel_queue_count >= parallel_queue_cap && !parallel_abort && !stop_activity)
+        while (parallel_queue_count >= parallel_queue_cap && !parallel_abort && !ParallelStopped(job))
         {
             pthread_mutex_unlock(&parallel_queue_mutex);
             sysUsleep(1000);
             pthread_mutex_lock(&parallel_queue_mutex);
         }
 
-        if (parallel_abort || stop_activity)
+        if (parallel_abort || ParallelStopped(job))
         {
             // Job stopping: drop the node; caller still owns `data`.
             pthread_mutex_unlock(&parallel_queue_mutex);
@@ -807,7 +886,7 @@ namespace Actions
         const char *src = (const char *)data;
         uint64_t remaining = len;
 
-        if (parallel_abort || stop_activity)
+        if (parallel_abort || ParallelStopped(ctx->job))
         {
             ctx->aborted = true;
             return 0;
@@ -920,7 +999,7 @@ namespace Actions
 
         for (int attempt = 0; attempt < attempts && !streamed; attempt++)
         {
-            if (stop_activity || parallel_abort)
+            if (ParallelStopped(job) || parallel_abort)
                 break;
 
             ParallelStreamCtx ctx;
@@ -955,7 +1034,7 @@ namespace Actions
                 break;
             }
 
-            if (ctx.aborted || stop_activity || parallel_abort)
+            if (ctx.aborted || ParallelStopped(job) || parallel_abort)
             {
                 ParallelReturnBuffer(ctx.staging); // worker still owns the partial buffer
                 break;                             // cancelled or aborted, not a transfer failure
@@ -965,8 +1044,15 @@ namespace Actions
                              arg->index, (unsigned long long)next_offset, client->LastResponse());
             if (attempt + 1 < attempts)
             {
-                ParallelSetRetryMessage(attempt + 1, remote_settings->transfer_retries);
-                sysUsleep(1000000);
+                ParallelSetRetryMessage(job, attempt + 1, remote_settings->transfer_retries);
+                // Cancel-aware backoff: the job's stop flag ends the wait
+                // early instead of sleeping the full second.
+                for (int slice = 0; slice < 10; slice++)
+                {
+                    if (ParallelStopped(job) || parallel_abort)
+                        break;
+                    sysUsleep(100000);
+                }
             }
 
             // Resume after the last piece that reached the queue; the writer
@@ -1003,7 +1089,7 @@ namespace Actions
         state.reserved = 0;
         state.total_size = job->total_size;
 
-        while (!stop_activity && !parallel_abort)
+        while (!ParallelStopped(job) && !parallel_abort)
         {
             ParallelPendingChunk *node = nullptr;
             {
@@ -1011,7 +1097,7 @@ namespace Actions
                 // Poll with a short sleep instead of a condition variable:
                 // pte's condvar uses a single wakeup token (baton) scheme
                 // that loses wakeups when several threads wait on the cond.
-                while (!parallel_abort && !stop_activity &&
+                while (!parallel_abort && !ParallelStopped(job) &&
                        job->total_landed < job->total_size &&
                        parallel_queue_head == nullptr &&
                        parallel_workers_remaining.load() > 0)
@@ -1021,7 +1107,7 @@ namespace Actions
                     pthread_mutex_lock(&parallel_queue_mutex);
                 }
 
-                if (parallel_abort || stop_activity || job->total_landed >= job->total_size)
+                if (parallel_abort || ParallelStopped(job) || job->total_landed >= job->total_size)
                 {
                     pthread_mutex_unlock(&parallel_queue_mutex);
                     break;
@@ -1073,7 +1159,7 @@ namespace Actions
             job->landed[node->part] = offset + size - node->part * job->part_size;
             job->total_landed += size;
 
-            ParallelProgressAdd(size);
+            ParallelProgressAdd(job, size);
 
             if (job->state_file >= 0)
             {
@@ -1182,6 +1268,7 @@ namespace Actions
                         if (ret)
                             FS::Rm(state);
                         retry_message[0] = '\0';
+                        Activities::MessageCurrent("");
                         return ret;
                     }
 
@@ -1230,6 +1317,7 @@ namespace Actions
             {
                 // A finished single-stream download whose rename never ran.
                 retry_message[0] = '\0';
+                Activities::MessageCurrent("");
                 return FS::Move(part, dest_path) ? 1 : 0;
             }
             else if (prefix > total_size)
@@ -1303,7 +1391,10 @@ namespace Actions
         if (already > 0)
             SetResumeMessage(already);
         else
+        {
             retry_message[0] = '\0';
+            Activities::MessageCurrent("");
+        }
 
         {
             int64_t on_disk = FS::GetSize(part);
@@ -1336,6 +1427,7 @@ namespace Actions
         job.total_landed = already;
         memcpy(job.landed, st.landed, sizeof(job.landed));
         job.error[0] = '\0';
+        job.activity_id = Activities::CurrentId();
         job.fd = part_fd;
         job.state_file = state_file;
 
@@ -1415,7 +1507,7 @@ namespace Actions
             free(parallel_buffer_pool[i]);
         parallel_buffer_pool_count = 0;
 
-        bool all_done = (job.total_landed == total_size) && !stop_activity;
+        bool all_done = (job.total_landed == total_size) && !ParallelStopped(&job);
 
         if (all_done)
         {
@@ -1423,6 +1515,7 @@ namespace Actions
             if (ret)
                 FS::Rm(state);
             retry_message[0] = '\0';
+            Activities::MessageCurrent("");
             return ret;
         }
 
@@ -1442,10 +1535,11 @@ namespace Actions
         std::string part = PartialPath(dest);
         int attempts = remote_settings->transfer_retries + 1;
         retry_message[0] = '\0';
+        Activities::MessageCurrent("");
 
         for (int attempt = 0; attempt < attempts; attempt++)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 return 0;
 
             int64_t remote_size = -1;
@@ -1466,6 +1560,7 @@ namespace Actions
                     // The client rejected resuming (e.g. WebDAV PATCH is not
                     // supported). Do not retry the same unsupported operation.
                     retry_message[0] = '\0';
+                    Activities::MessageCurrent("");
                     return 0;
                 }
 
@@ -1480,6 +1575,7 @@ namespace Actions
                 if (client->Rename(part, dest))
                 {
                     retry_message[0] = '\0';
+                    Activities::MessageCurrent("");
                     return 1;
                 }
                 // Some servers refuse to replace an existing destination.
@@ -1490,18 +1586,19 @@ namespace Actions
                     if (client->Rename(part, dest))
                     {
                         retry_message[0] = '\0';
+                        Activities::MessageCurrent("");
                         return 1;
                     }
                 }
             }
 
-            if (stop_activity)
+            if (Activities::Stopped())
                 return 0;
 
             if (attempt + 1 < attempts)
             {
                 SetRetryMessage(attempt + 1, remote_settings->transfer_retries);
-                sysUsleep(1000000);
+                SleepUnlessStopped(1000000);
             }
         }
 
@@ -1509,28 +1606,10 @@ namespace Actions
     }
 
     // Only one overwrite question is shown at a time; the answer belongs to the
-    // operation that asked it.
+    // operation that asked it. The per-thread overwrite policy snapshot now
+    // lives in the activity tracker (Activities::OverwriteType), taken by
+    // Activities::Guard when the worker thread registers its activity.
     static pthread_mutex_t confirm_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-    // Per-activity snapshot of the overwrite policy, so "always overwrite"
-    // only affects the transfer that asked for it. -1 means "not snapshotted
-    // yet", so OverwriteType() falls back to the global setting.
-    static thread_local int tls_overwrite_type = -1;
-
-    static int OverwriteType()
-    {
-        return tls_overwrite_type >= 0 ? tls_overwrite_type : overwrite_type;
-    }
-
-    static void SetOverwriteType(int type)
-    {
-        tls_overwrite_type = type;
-    }
-
-    static void SnapshotOverwrite()
-    {
-        tls_overwrite_type = overwrite_type;
-    }
 
     // Asks the user whether dest may be overwritten and returns true when it may.
     static bool PromptOverwrite(const char *dest)
@@ -1550,7 +1629,7 @@ namespace Actions
         if (confirm_state == CONFIRM_ALL)
         {
             dont_prompt_overwrite = true;
-            SetOverwriteType(OVERWRITE_ALL);
+            Activities::SetOverwriteType(OVERWRITE_ALL);
             confirm_state = CONFIRM_YES;
         }
         else if (confirm_state == CONFIRM_CANCEL)
@@ -1558,6 +1637,7 @@ namespace Actions
             // Cancel stops the whole transfer: skip this file and abort
             // every remaining file in the current operation.
             stop_activity = true;
+            Activities::Cancel(Activities::CurrentId());
             confirm_state = CONFIRM_NO;
         }
         pthread_mutex_unlock(&confirm_mutex);
@@ -1568,6 +1648,7 @@ namespace Actions
     {
         int ret;
         retry_message[0] = '\0';
+        Activities::MessageCurrent("");
         if (!RemotePool::CurrentClient()->Ping())
         {
             RemotePool::CurrentClient()->Quit();
@@ -1575,11 +1656,11 @@ namespace Actions
             return 0;
         }
 
-        if (OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
+        if (Activities::OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
         {
             PromptOverwrite(dest);
         }
-        else if (OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
+        else if (Activities::OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -1604,7 +1685,7 @@ namespace Actions
 
     int Upload(const DirEntry &src, const char *dest)
     {
-        if (stop_activity)
+        if (Activities::Stopped())
             return 1;
 
         int ret;
@@ -1615,7 +1696,7 @@ namespace Actions
             RemotePool::CurrentClient()->Mkdir(dest);
             for (int i = 0; i < entries.size(); i++)
             {
-                if (stop_activity)
+                if (Activities::Stopped())
                     return 1;
 
                 int path_length = strlen(dest) + entries[i].name.size() + 2;
@@ -1637,6 +1718,7 @@ namespace Actions
                 }
                 else
                 {
+                    Activities::ItemCurrent(entries[i].path);
                     snprintf(activity_message, 1024, "%s %s", lang_strings[STR_UPLOADING], entries[i].path.c_str());
                     bytes_to_download = entries[i].file_size;
                     bytes_transfered = 0;
@@ -1657,6 +1739,7 @@ namespace Actions
             int path_length = strlen(dest) + src.name.size() + 2;
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
+            Activities::ItemCurrent(src.path);
             snprintf(activity_message, 1024, "%s %s", lang_strings[STR_UPLOADING], src.name.c_str());
             bytes_to_download = src.file_size;
             ret = UploadFile(src.path.c_str(), new_path);
@@ -1673,6 +1756,12 @@ namespace Actions
 
     void *UploadFilesThread(void *argp)
     {
+        TransferJob *job = static_cast<TransferJob *>(argp);
+        Activities::Guard activity(ACTIVITY_UPLOAD, STR_UPLOADING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -1682,25 +1771,22 @@ namespace Actions
             Windows::SetModalMode(false);
             return nullptr;
         }
-        SnapshotOverwrite();
         file_transfering = true;
-        std::vector<DirEntry> files;
-        if (multi_selected_local_files.size() > 0)
-            std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(files));
-        else
-            files.push_back(selected_local_file);
 
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
+            if (Activities::Stopped())
+                break;
+
             if (it->isDir)
             {
                 char new_dir[512];
-                sprintf(new_dir, "%s%s%s", remote_directory, FS::hasEndSlash(remote_directory) ? "" : "/", it->name.c_str());
+                sprintf(new_dir, "%s%s%s", target.c_str(), FS::hasEndSlash(target.c_str()) ? "" : "/", it->name.c_str());
                 Upload(*it, new_dir);
             }
             else
             {
-                Upload(*it, remote_directory);
+                Upload(*it, target.c_str());
             }
         }
         activity_inprogess = false;
@@ -1714,9 +1800,17 @@ namespace Actions
     void UploadFiles()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, UploadFilesThread, NULL);
+        TransferJob *job = new TransferJob();
+        if (multi_selected_local_files.size() > 0)
+            std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(job->files));
+        else
+            job->files.push_back(selected_local_file);
+        job->target = remote_directory;
+
+        int res = pthread_create(&bk_activity_thid, NULL, UploadFilesThread, job);
         if (res != 0)
         {
+            delete job;
             activity_inprogess = false;
             file_transfering = false;
             multi_selected_local_files.clear();
@@ -1737,11 +1831,11 @@ namespace Actions
             return 0;
         }
 
-        if (OverwriteType() == OVERWRITE_PROMPT && FS::FileExists(dest))
+        if (Activities::OverwriteType() == OVERWRITE_PROMPT && FS::FileExists(dest))
         {
             PromptOverwrite(dest);
         }
-        else if (OverwriteType() == OVERWRITE_NONE && FS::FileExists(dest))
+        else if (Activities::OverwriteType() == OVERWRITE_NONE && FS::FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -1769,7 +1863,7 @@ namespace Actions
 
     int Download(const DirEntry &src, const char *dest)
     {
-        if (stop_activity)
+        if (Activities::Stopped())
             return 1;
 
         int ret;
@@ -1780,7 +1874,7 @@ namespace Actions
             FS::MkDirs(dest);
             for (int i = 0; i < entries.size(); i++)
             {
-                if (stop_activity)
+                if (Activities::Stopped())
                     return 1;
 
                 int path_length = strlen(dest) + entries[i].name.size() + 2;
@@ -1802,6 +1896,7 @@ namespace Actions
                 }
                 else
                 {
+                    Activities::ItemCurrent(entries[i].path);
                     snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DOWNLOADING], entries[i].path.c_str());
                     ret = DownloadFile(entries[i].path.c_str(), new_path);
                     if (ret <= 0)
@@ -1822,6 +1917,7 @@ namespace Actions
             int path_length = strlen(dest) + src.name.size() + 2;
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
+            Activities::ItemCurrent(src.path);
             snprintf(activity_message, 1024, "%s %s", lang_strings[STR_DOWNLOADING], src.path.c_str());
             ret = DownloadFile(src.path.c_str(), new_path);
             if (ret <= 0)
@@ -1840,6 +1936,12 @@ namespace Actions
 
     void *DownloadFilesThread(void *argp)
     {
+        TransferJob *job = static_cast<TransferJob *>(argp);
+        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -1849,25 +1951,23 @@ namespace Actions
             Windows::SetModalMode(false);
             return nullptr;
         }
-        SnapshotOverwrite();
         file_transfering = true;
-        std::vector<DirEntry> files;
-        if (multi_selected_remote_files.size() > 0)
-            std::copy(multi_selected_remote_files.begin(), multi_selected_remote_files.end(), std::back_inserter(files));
-        else
-            files.push_back(selected_remote_file);
 
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
+            if (Activities::Stopped())
+                break;
+
+            Activities::ItemCurrent(it->path);
             if (it->isDir)
             {
                 char new_dir[512];
-                sprintf(new_dir, "%s%s%s", local_directory, FS::hasEndSlash(local_directory) ? "" : "/", it->name.c_str());
+                sprintf(new_dir, "%s%s%s", target.c_str(), FS::hasEndSlash(target.c_str()) ? "" : "/", it->name.c_str());
                 Download(*it, new_dir);
             }
             else
             {
-                Download(*it, local_directory);
+                Download(*it, target.c_str());
             }
         }
         file_transfering = false;
@@ -1875,16 +1975,23 @@ namespace Actions
         multi_selected_remote_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
-        //return nullptr;
         return nullptr;
     }
 
     void DownloadFiles()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, DownloadFilesThread, NULL);
+        TransferJob *job = new TransferJob();
+        if (multi_selected_remote_files.size() > 0)
+            std::copy(multi_selected_remote_files.begin(), multi_selected_remote_files.end(), std::back_inserter(job->files));
+        else
+            job->files.push_back(selected_remote_file);
+        job->target = local_directory;
+
+        int res = pthread_create(&bk_activity_thid, NULL, DownloadFilesThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             multi_selected_remote_files.clear();
@@ -1942,6 +2049,7 @@ namespace Actions
 
     void *InstallRemotePkgsThread(void *argp)
     {
+        Activities::Guard activity(ACTIVITY_INSTALL, STR_INSTALLING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -1954,6 +2062,9 @@ namespace Actions
         int failed = 0;
         int success = 0;
         int skipped = 0;
+        // Declared up here: the confirm path below uses goto, which cannot
+        // jump over this initialization.
+        uint32_t index = 0;
 
         std::vector<DirEntry> files;
         if (multi_selected_remote_files.size() > 0)
@@ -1966,6 +2077,7 @@ namespace Actions
         {
             std::string url = INSTALLER::getRemoteUrl(files.begin()->path);
             sprintf(activity_message, "%s", lang_strings[STR_CHECKING_REMOTE_SERVER_MSG]);
+            Activities::MessageCurrent(lang_strings[STR_CHECKING_REMOTE_SERVER_MSG]);
             file_transfering = false;
             if (!INSTALLER::canInstallRemotePkg(url))
             {
@@ -1995,10 +2107,11 @@ namespace Actions
             download_and_install = true;
         }
         
-        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
+        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it, index++)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
+            Activities::CountCurrent(index + 1, (uint32_t)files.size());
             sprintf(activity_message, "%s %s", lang_strings[STR_INSTALLING], it->name.c_str());
 
             if (!it->isDir)
@@ -2016,6 +2129,7 @@ namespace Actions
                     {
                         if (header.pkg_magic == PKG_MAGIC)
                         {
+                            Activities::ItemCurrent(it->path);
                             if (download_and_install)
                             {
                                 if (DownloadAndInstallPkg(it->path, &header) == 0)
@@ -2070,6 +2184,7 @@ namespace Actions
 
     void *InstallLocalPkgsThread(void *argp)
     {
+        Activities::Guard activity(ACTIVITY_INSTALL, STR_INSTALLING, ACTIVITY_NATIVE, ACTIVITY_LOCAL);
         int failed = 0;
         int success = 0;
         int skipped = 0;
@@ -2081,10 +2196,12 @@ namespace Actions
         else
             files.push_back(selected_local_file);
 
-        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
+        uint32_t index = 0;
+        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it, index++)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
+            Activities::CountCurrent(index + 1, (uint32_t)files.size());
             sprintf(activity_message, "%s %s", lang_strings[STR_INSTALLING], it->name.c_str());
 
             if (!it->isDir)
@@ -2101,16 +2218,19 @@ namespace Actions
                     {
                         if (header.pkg_magic == PKG_MAGIC)
                         {
+                            Activities::ItemCurrent(it->path);
                             if ((ret = INSTALLER::InstallLocalPkg(it->path, &header)) <= 0)
                             {
                                 if (ret == -1)
                                 {
                                     sprintf(activity_message, "%s - %s", it->name.c_str(), lang_strings[STR_INSTALL_FROM_DATA_MSG]);
+                                    Activities::MessageCurrent(activity_message);
                                     sysUsleep(3000000);
                                 }
                                 else if (ret == -2)
                                 {
                                     sprintf(activity_message, "%s - %s", it->name.c_str(), lang_strings[STR_ALREADY_INSTALLED_MSG]);
+                                    Activities::MessageCurrent(activity_message);
                                     sysUsleep(3000000);
                                 }
                                 failed++;
@@ -2153,20 +2273,21 @@ namespace Actions
 
     void *ExtractZipThread(void *argp)
     {
-        FS::MkDirs(extract_zip_folder);
-        std::vector<DirEntry> files;
-        if (multi_selected_local_files.size() > 0)
-            std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(files));
-        else
-            files.push_back(selected_local_file);
+        ArchiveJob *job = static_cast<ArchiveJob *>(argp);
+        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_NATIVE, ACTIVITY_LOCAL);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
 
+        FS::MkDirs(target.c_str());
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
             if (!it->isDir)
             {
-                int ret = ZipUtil::Extract(*it, extract_zip_folder);
+                Activities::ItemCurrent("\"" + it->path + "\" to \"" + target + "\"");
+                int ret = ZipUtil::Extract(*it, target.c_str());
                 if (ret == 0)
                 {
                     sprintf(status_message, "%s %s", lang_strings[STR_FAILED_TO_EXTRACT], it->name.c_str());
@@ -2184,9 +2305,17 @@ namespace Actions
     void ExtractLocalZips()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, ExtractZipThread, NULL);
+        ArchiveJob *job = new ArchiveJob();
+        if (multi_selected_local_files.size() > 0)
+            std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(job->files));
+        else
+            job->files.push_back(selected_local_file);
+        job->target = extract_zip_folder;
+
+        int res = pthread_create(&bk_activity_thid, NULL, ExtractZipThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             multi_selected_local_files.clear();
@@ -2196,6 +2325,12 @@ namespace Actions
 
     void *ExtractRemoteZipThread(void *argp)
     {
+        ArchiveJob *job = static_cast<ArchiveJob *>(argp);
+        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -2206,20 +2341,15 @@ namespace Actions
             return nullptr;
         }
 
-        FS::MkDirs(extract_zip_folder);
-        std::vector<DirEntry> files;
-        if (multi_selected_remote_files.size() > 0)
-            std::copy(multi_selected_remote_files.begin(), multi_selected_remote_files.end(), std::back_inserter(files));
-        else
-            files.push_back(selected_remote_file);
-
+        FS::MkDirs(target.c_str());
         for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
             if (!it->isDir)
             {
-                int ret = ZipUtil::Extract(*it, extract_zip_folder, RemotePool::CurrentClient());
+                Activities::ItemCurrent("\"" + it->path + "\" to \"" + target + "\"");
+                int ret = ZipUtil::Extract(*it, target.c_str(), RemotePool::CurrentClient());
                 if (ret == 0)
                 {
                     sprintf(status_message, "%s %s", lang_strings[STR_FAILED_TO_EXTRACT], it->name.c_str());
@@ -2231,40 +2361,48 @@ namespace Actions
         multi_selected_remote_files.clear();
         Windows::SetModalMode(false);
         selected_action = ACTION_REFRESH_LOCAL_FILES;
-       
+
         return NULL;
     }
 
     void ExtractRemoteZips()
     {
-        
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, ExtractRemoteZipThread, NULL);
+        ArchiveJob *job = new ArchiveJob();
+        if (multi_selected_remote_files.size() > 0)
+            std::copy(multi_selected_remote_files.begin(), multi_selected_remote_files.end(), std::back_inserter(job->files));
+        else
+            job->files.push_back(selected_remote_file);
+        job->target = extract_zip_folder;
+
+        int res = pthread_create(&bk_activity_thid, NULL, ExtractRemoteZipThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             multi_selected_remote_files.clear();
             Windows::SetModalMode(false);
         }
-       
     }
 
     void *MakeZipThread(void *argp)
     {
-        struct zip *zf = zip_open(zip_file_path, ZIP_CREATE, NULL);
+        ArchiveJob *job = static_cast<ArchiveJob *>(argp);
+        Activities::Guard activity(ACTIVITY_COMPRESS, STR_COMPRESSING, ACTIVITY_NATIVE, ACTIVITY_LOCAL);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
+        struct zip *zf = zip_open(target.c_str(), ZIP_CREATE, NULL);
         if (zf != NULL)
         {
-            std::vector<DirEntry> files;
-            if (multi_selected_local_files.size() > 0)
-                std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(files));
-            else
-                files.push_back(selected_local_file);
-
             for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
             {
-                if (stop_activity)
+                if (Activities::Stopped())
                     break;
+
+                Activities::ItemCurrent("\"" + it->path + "\" to \"" + target + "\"");
                 int res = ZipUtil::ZipAddPath(zf, it->path, it->directory.size()+1);
                 if (res <= 0)
                 {
@@ -2289,9 +2427,17 @@ namespace Actions
     void MakeLocalZip()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, MakeZipThread, NULL);
+        ArchiveJob *job = new ArchiveJob();
+        if (multi_selected_local_files.size() > 0)
+            std::copy(multi_selected_local_files.begin(), multi_selected_local_files.end(), std::back_inserter(job->files));
+        else
+            job->files.push_back(selected_local_file);
+        job->target = zip_file_path;
+
+        int res = pthread_create(&bk_activity_thid, NULL, MakeZipThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             multi_selected_local_files.clear();
@@ -2337,6 +2483,8 @@ namespace Actions
             client->SetConnmode(FtpClient::pasv);
             client->SetCallbackBytes(1);
             client->SetCallbackXferFunction(FtpCallback);
+            // The callback reports progress for this instance's transfer.
+            client->SetCallbackArg(client);
             return client;
         }
 
@@ -2445,11 +2593,11 @@ namespace Actions
     int CopyOrMoveLocalFile(const char *src, const char *dest, bool isCopy)
     {
         int ret;
-        if (OverwriteType() == OVERWRITE_PROMPT && FS::FileExists(dest))
+        if (Activities::OverwriteType() == OVERWRITE_PROMPT && FS::FileExists(dest))
         {
             PromptOverwrite(dest);
         }
-        else if (OverwriteType() == OVERWRITE_NONE && FS::FileExists(dest))
+        else if (Activities::OverwriteType() == OVERWRITE_NONE && FS::FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -2472,7 +2620,7 @@ namespace Actions
 
     int CopyOrMove(const DirEntry &src, const char *dest, bool isCopy)
     {
-        if (stop_activity)
+        if (Activities::Stopped())
             return 1;
 
         int ret;
@@ -2493,7 +2641,7 @@ namespace Actions
             FS::MkDirs(dest);
             for (int i = 0; i < entries.size(); i++)
             {
-                if (stop_activity)
+                if (Activities::Stopped())
                     return 1;
 
                 int path_length = strlen(dest) + entries[i].name.size() + 2;
@@ -2517,6 +2665,7 @@ namespace Actions
                 }
                 else
                 {
+                    Activities::ItemCurrent(entries[i].path);
                     snprintf(activity_message, 1024, "%s %s", isCopy ? lang_strings[STR_COPYING] : lang_strings[STR_MOVING], entries[i].path.c_str());
                     bytes_to_download = entries[i].file_size;
                     bytes_transfered = 0;
@@ -2542,6 +2691,7 @@ namespace Actions
             int path_length = strlen(dest) + src.name.size() + 2;
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
+            Activities::ItemCurrent(src.path);
             snprintf(activity_message, 1024, "%s %s", isCopy ? lang_strings[STR_COPYING] : lang_strings[STR_MOVING], src.name.c_str());
             bytes_to_download = src.file_size;
             ret = CopyOrMoveLocalFile(src.path.c_str(), new_path, isCopy);
@@ -2586,30 +2736,35 @@ namespace Actions
 
     void *MoveLocalFilesThread(void *argp)
     {
-        SnapshotOverwrite();
+        TransferJob *job = static_cast<TransferJob *>(argp);
+        Activities::Guard activity(ACTIVITY_MOVE, STR_MOVING, ACTIVITY_NATIVE, ACTIVITY_LOCAL);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         file_transfering = true;
-        for (std::vector<DirEntry>::iterator it = local_paste_files.begin(); it != local_paste_files.end(); ++it)
+        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
 
-            if (it->directory == local_directory)
+            if (it->directory == target)
                 continue;
 
             if (it->isDir)
             {
-                if (strncmp(local_directory, it->path.c_str(), it->path.size()) == 0)
+                if (strncmp(target.c_str(), it->path.c_str(), it->path.size()) == 0)
                 {
                     sprintf(status_message, "%s", lang_strings[STR_CANT_MOVE_TO_SUBDIR_MSG]);
                     continue;
                 }
                 char new_dir[512];
-                sprintf(new_dir, "%s%s%s", local_directory, FS::hasEndSlash(local_directory) ? "" : "/", it->name.c_str());
+                sprintf(new_dir, "%s%s%s", target.c_str(), FS::hasEndSlash(target.c_str()) ? "" : "/", it->name.c_str());
                 CopyOrMove(*it, new_dir, false);
             }
             else
             {
-                CopyOrMove(*it, local_directory, false);
+                CopyOrMove(*it, target.c_str(), false);
             }
         }
         activity_inprogess = false;
@@ -2623,9 +2778,14 @@ namespace Actions
     void MoveLocalFiles()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, MoveLocalFilesThread, NULL);
+        TransferJob *job = new TransferJob();
+        job->files.assign(local_paste_files.begin(), local_paste_files.end());
+        job->target = local_directory;
+
+        int res = pthread_create(&bk_activity_thid, NULL, MoveLocalFilesThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             local_paste_files.clear();
@@ -2635,24 +2795,29 @@ namespace Actions
 
     void *CopyLocalFilesThread(void *argp)
     {
-        SnapshotOverwrite();
+        TransferJob *job = static_cast<TransferJob *>(argp);
+        Activities::Guard activity(ACTIVITY_COPY, STR_COPYING, ACTIVITY_NATIVE, ACTIVITY_LOCAL);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         file_transfering = true;
-        for (std::vector<DirEntry>::iterator it = local_paste_files.begin(); it != local_paste_files.end(); ++it)
+        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
 
-            bool same_folder = (it->directory == local_directory);
+            bool same_folder = (it->directory == target);
             std::string dest_name = it->name;
             if (same_folder)
-                dest_name = UniqueLocalName(local_directory, it->name);
+                dest_name = UniqueLocalName(target, it->name);
 
-            std::string new_path = std::string(local_directory) +
-                                   (FS::hasEndSlash(local_directory) ? "" : "/") + dest_name;
+            std::string new_path = target +
+                                   (FS::hasEndSlash(target.c_str()) ? "" : "/") + dest_name;
 
             if (it->isDir)
             {
-                if (!same_folder && strncmp(local_directory, it->path.c_str(), it->path.size()) == 0)
+                if (!same_folder && strncmp(target.c_str(), it->path.c_str(), it->path.size()) == 0)
                 {
                     sprintf(status_message, "%s", lang_strings[STR_CANT_COPY_TO_SUBDIR_MSG]);
                     continue;
@@ -2665,7 +2830,7 @@ namespace Actions
             }
             else
             {
-                CopyOrMove(*it, local_directory, true);
+                CopyOrMove(*it, target.c_str(), true);
             }
         }
         activity_inprogess = false;
@@ -2679,9 +2844,14 @@ namespace Actions
     void CopyLocalFiles()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, CopyLocalFilesThread, NULL);
+        TransferJob *job = new TransferJob();
+        job->files.assign(local_paste_files.begin(), local_paste_files.end());
+        job->target = local_directory;
+
+        int res = pthread_create(&bk_activity_thid, NULL, CopyLocalFilesThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             local_paste_files.clear();
@@ -2691,12 +2861,15 @@ namespace Actions
 
     int CopyOrMoveRemoteFile(const std::string &src, const std::string &dest, bool isCopy)
     {
+        if (Activities::Stopped())
+            return 0;
+
         int ret;
-        if (OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
+        if (Activities::OverwriteType() == OVERWRITE_PROMPT && RemotePool::CurrentClient()->FileExists(dest))
         {
             PromptOverwrite(dest.c_str());
         }
-        else if (OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
+        else if (Activities::OverwriteType() == OVERWRITE_NONE && RemotePool::CurrentClient()->FileExists(dest))
         {
             confirm_state = CONFIRM_NO;
         }
@@ -2718,6 +2891,12 @@ namespace Actions
 
     void *MoveRemoteFilesThread(void *argp)
     {
+        TransferJob *job = static_cast<TransferJob *>(argp);
+        Activities::Guard activity(ACTIVITY_MOVE, STR_MOVING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -2727,27 +2906,27 @@ namespace Actions
             Windows::SetModalMode(false);
             return nullptr;
         }
-        SnapshotOverwrite();
         file_transfering = false;
-        for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
+        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
 
-            if (it->directory == remote_directory)
+            if (it->directory == target)
                 continue;
 
             char new_path[1024];
-            sprintf(new_path, "%s%s%s", remote_directory, FS::hasEndSlash(remote_directory) ? "" : "/", it->name.c_str());
+            sprintf(new_path, "%s%s%s", target.c_str(), FS::hasEndSlash(target.c_str()) ? "" : "/", it->name.c_str());
             if (it->isDir)
             {
-                if (strncmp(remote_directory, it->path.c_str(), it->path.size()) == 0)
+                if (strncmp(target.c_str(), it->path.c_str(), it->path.size()) == 0)
                 {
                     sprintf(status_message, "%s", lang_strings[STR_CANT_MOVE_TO_SUBDIR_MSG]);
                     continue;
                 }
             }
 
+            Activities::ItemCurrent(it->path);
             snprintf(activity_message, 1024, "%s %s", lang_strings[STR_MOVING], it->path.c_str());
             int res = CopyOrMoveRemoteFile(it->path, new_path, false);
             if (res == 0)
@@ -2764,9 +2943,14 @@ namespace Actions
     void MoveRemoteFiles()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, MoveRemoteFilesThread, NULL);
+        TransferJob *job = new TransferJob();
+        job->files.assign(remote_paste_files.begin(), remote_paste_files.end());
+        job->target = remote_directory;
+
+        int res = pthread_create(&bk_activity_thid, NULL, MoveRemoteFilesThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             remote_paste_files.clear();
@@ -2776,7 +2960,7 @@ namespace Actions
 
     int CopyRemotePath(const DirEntry &src, const char *dest)
     {
-        if (stop_activity)
+        if (Activities::Stopped())
             return 1;
 
         int ret;
@@ -2787,7 +2971,7 @@ namespace Actions
             RemotePool::CurrentClient()->Mkdir(dest);
             for (int i = 0; i < entries.size(); i++)
             {
-                if (stop_activity)
+                if (Activities::Stopped())
                     return 1;
 
                 int path_length = strlen(dest) + entries[i].name.size() + 2;
@@ -2809,6 +2993,7 @@ namespace Actions
                 }
                 else
                 {
+                    Activities::ItemCurrent(entries[i].path);
                     snprintf(activity_message, 1024, "%s %s", lang_strings[STR_COPYING], entries[i].path.c_str());
                     bytes_to_download = entries[i].file_size;
                     bytes_transfered = 0;
@@ -2829,6 +3014,7 @@ namespace Actions
             int path_length = strlen(dest) + src.name.size() + 2;
             char *new_path = (char *)malloc(path_length);
             snprintf(new_path, path_length, "%s%s%s", dest, FS::hasEndSlash(dest) ? "" : "/", src.name.c_str());
+            Activities::ItemCurrent(src.path);
             snprintf(activity_message, 1024, "%s %s", lang_strings[STR_COPYING], src.name.c_str());
             ret = CopyOrMoveRemoteFile(src.path, new_path, true);
             if (ret <= 0)
@@ -2844,6 +3030,12 @@ namespace Actions
 
     void *CopyRemoteFilesThread(void *argp)
     {
+        TransferJob *job = static_cast<TransferJob *>(argp);
+        Activities::Guard activity(ACTIVITY_COPY, STR_COPYING, ACTIVITY_NATIVE, ACTIVITY_REMOTE);
+        std::vector<DirEntry> files = job->files;
+        std::string target = job->target;
+        delete job;
+
         ThreadClient thread_client;
         if (thread_client.held == nullptr)
         {
@@ -2853,32 +3045,33 @@ namespace Actions
             Windows::SetModalMode(false);
             return nullptr;
         }
-        SnapshotOverwrite();
         file_transfering = false;
-        for (std::vector<DirEntry>::iterator it = remote_paste_files.begin(); it != remote_paste_files.end(); ++it)
+        for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
 
-            if (it->directory == remote_directory)
+            if (it->directory == target)
                 continue;
 
             char new_path[1024];
-            sprintf(new_path, "%s%s%s", remote_directory, FS::hasEndSlash(remote_directory) ? "" : "/", it->name.c_str());
+            sprintf(new_path, "%s%s%s", target.c_str(), FS::hasEndSlash(target.c_str()) ? "" : "/", it->name.c_str());
             if (it->isDir)
             {
-                if (strncmp(remote_directory, it->path.c_str(), it->path.size()) == 0)
+                if (strncmp(target.c_str(), it->path.c_str(), it->path.size()) == 0)
                 {
                     sprintf(status_message, "%s", lang_strings[STR_CANT_COPY_TO_SUBDIR_MSG]);
                     continue;
                 }
+                Activities::ItemCurrent(it->path);
                 int res = CopyRemotePath(*it, new_path);
                 if (res == 0)
                     sprintf(status_message, "%s - %s", it->name.c_str(), lang_strings[STR_FAIL_COPY_MSG]);
             }
             else
             {
-                int res = CopyRemotePath(*it, remote_directory);
+                Activities::ItemCurrent(it->path);
+                int res = CopyRemotePath(*it, target.c_str());
                 if (res == 0)
                     sprintf(status_message, "%s - %s", it->name.c_str(), lang_strings[STR_FAIL_COPY_MSG]);
             }
@@ -2894,9 +3087,14 @@ namespace Actions
     void CopyRemoteFiles()
     {
         sprintf(status_message, "%s", "");
-        int res = pthread_create(&bk_activity_thid, NULL, CopyRemoteFilesThread, NULL);
+        TransferJob *job = new TransferJob();
+        job->files.assign(remote_paste_files.begin(), remote_paste_files.end());
+        job->target = remote_directory;
+
+        int res = pthread_create(&bk_activity_thid, NULL, CopyRemoteFilesThread, job);
         if (res != 0)
         {
+            delete job;
             file_transfering = false;
             activity_inprogess = false;
             remote_paste_files.clear();

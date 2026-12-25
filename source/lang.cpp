@@ -182,6 +182,19 @@ char lang_strings[LANG_STRINGS_NUM][LANG_STR_SIZE] = {
 	"Parallel download threads",																			// STR_PARALLEL_DOWNLOADS
 	"Skip",																								// STR_SKIP
 	"Always overwrite",																						// STR_ALWAYS_OVERWRITE
+	"Move",																							// STR_MOVE
+	"Running",																							// STR_STATE_RUNNING
+	"Done",																							// STR_STATE_DONE
+	"Failed",																							// STR_STATE_FAILED
+	"Cancelled",																						// STR_STATE_CANCELLED
+	"Partial",																						// STR_STATE_PARTIAL
+	"Native",																							// STR_ORIGIN_NATIVE
+	"Web",																								// STR_ORIGIN_WEB
+	"Activities",																						// STR_ACTIVITIES
+	"Clear completed",																				// STR_CLEAR_COMPLETED
+	"Show activities dialog on new activity",												// STR_SHOW_ACTIVITIES_DIALOG
+	"Cancelling…",																						// STR_CANCELLING
+	"Cannot perform operation while activity is in progress",							// STR_ACTIVITY_IN_PROGRESS_MSG
 };
 
 bool needs_extended_font = false;

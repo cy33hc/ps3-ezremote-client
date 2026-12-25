@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "activity.h"
 
 #include <algorithm>
 #include <atomic>
@@ -450,7 +451,7 @@ namespace FS
 
     int RmRecursive(const std::string &path)
     {
-        if (stop_activity)
+        if (Activities::Stopped())
             return 1;
 
         DIR *dfd = opendir(path.c_str());
@@ -489,11 +490,11 @@ namespace FS
                         return ret;
                     }
                 }
-            } while (dir != NULL && !stop_activity);
+            } while (dir != NULL && !Activities::Stopped());
 
             closedir(dfd);
 
-            if (stop_activity)
+            if (Activities::Stopped())
                 return 0;
 
             int ret = rmdir(path.c_str());
@@ -592,6 +593,7 @@ namespace FS
             }
 
             bytes_transfered += bytes_read;
+            Activities::ProgressCurrent((uint64_t)bytes_transfered, (uint64_t)bytes_to_download);
         }
 
         delete[] buf;

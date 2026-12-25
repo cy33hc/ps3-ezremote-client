@@ -8,3 +8,4 @@ build
 web/node_modules
 web/*.tsbuildinfo
 source/server/HTTP_SERVER_PLAN.md
+ACTIVITY_PORT_PLAN.md

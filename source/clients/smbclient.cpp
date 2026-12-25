@@ -15,6 +15,7 @@
 #include "clients/smbclient.h"
 #include "windows.h"
 #include "util.h"
+#include "activity.h"
 //#include <dbglogger.h>
 
 SmbClient::SmbClient()
@@ -142,14 +143,14 @@ int SmbClient::_Rmdir(const std::string &ppath)
  */
 int SmbClient::Rmdir(const std::string &path, bool recursive)
 {
-	if (stop_activity)
+	if (Activities::Stopped())
 		return 1;
 
 	std::vector<DirEntry> list = ListDir(path);
 	int ret;
 	for (int i = 0; i < list.size(); i++)
 	{
-		if (stop_activity)
+		if (Activities::Stopped())
 			return 1;
 
 		if (list[i].isDir && recursive)
@@ -165,6 +166,7 @@ int SmbClient::Rmdir(const std::string &path, bool recursive)
 		}
 		else
 		{
+			Activities::ItemCurrent(list[i].path);
 			sprintf(activity_message, "%s %s\n", lang_strings[STR_DELETING], list[i].path.c_str());
 			ret = Delete(list[i].path);
 			if (ret == 0)
@@ -199,6 +201,8 @@ int SmbClient::Get(const std::string &outputfile, const std::string &ppath, uint
 		sprintf(response, "%s", smb2_get_error(smb2));
 		return 0;
 	}
+	SetTotalBytes((uint64_t)bytes_to_download);
+	ResetTransferredBytes();
 
 	struct smb2fh* in = smb2_open(smb2, path.c_str(), O_RDONLY);
 	if (in == NULL)
@@ -218,7 +222,7 @@ int SmbClient::Get(const std::string &outputfile, const std::string &ppath, uint
 	int count = 0;
 	bytes_transfered = 0;
 	prev_tick = Util::GetTick();
-	while ((count = smb2_read(smb2, in, buff, max_read_size)) > 0)
+	while (!Activities::Stopped() && (count = smb2_read(smb2, in, buff, max_read_size)) > 0)
 	{
 		if (count < 0)
 		{
@@ -230,6 +234,8 @@ int SmbClient::Get(const std::string &outputfile, const std::string &ppath, uint
 		}
 		FS::Write(out, buff, count);
 		bytes_transfered += count;
+		AddTransferredBytes((uint64_t)count);
+		Activities::ProgressCurrent(TransferredBytes(), TotalBytes());
 	}
 	FS::Close(out);
 	smb2_close(smb2, in);
@@ -379,6 +385,8 @@ int SmbClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 		sprintf(response, "%s", lang_strings[STR_FAILED]);
 		return 0;
 	}
+	SetTotalBytes((uint64_t)bytes_to_download);
+	ResetTransferredBytes();
 
 	int in = FS::OpenRead(inputfile);
 	if (in < 0)
@@ -386,7 +394,7 @@ int SmbClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 		sprintf(response, "%s", lang_strings[STR_FAILED]);
 		return 0;
 	}
-	
+
 	struct smb2fh* out = smb2_open(smb2, path.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
 	if (out == NULL)
 	{
@@ -398,7 +406,7 @@ int SmbClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 	int count = 0;
 	bytes_transfered = 0;
 	prev_tick = Util::GetTick();
-	while ((count = FS::Read(in, buff, max_write_size)) > 0)
+	while (!Activities::Stopped() && (count = FS::Read(in, buff, max_write_size)) > 0)
 	{
 		if (count < 0)
 		{
@@ -410,6 +418,8 @@ int SmbClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 		}
 		smb2_write(smb2, out, buff, count);
 		bytes_transfered += count;
+		AddTransferredBytes((uint64_t)count);
+		Activities::ProgressCurrent(TransferredBytes(), TotalBytes());
 	}
 	FS::Close(in);
 	smb2_close(smb2, out);

@@ -10,6 +10,7 @@
 #include "lang.h"
 #include "util.h"
 #include "windows.h"
+#include "activity.h"
 #include "common.h"
 
 BaseClient::BaseClient(){};
@@ -33,6 +34,9 @@ int BaseClient::DownloadProgressCallback(void* ptr, double dTotalToDownload, dou
     CHTTPClient::ProgressFnStruct *progress_data = (CHTTPClient::ProgressFnStruct*) ptr;
     int64_t *bytes_transfered = (int64_t *) progress_data->pOwner;
 	*bytes_transfered = dNowDownloaded;
+    // The HTTP client library reports the transfer total itself, so the
+    // activity tracker gets an exact progress pair without the legacy globals.
+    Activities::ProgressCurrent((uint64_t)dNowDownloaded, (uint64_t)dTotalToDownload);
     return 0;
 }
 
@@ -41,6 +45,7 @@ int BaseClient::UploadProgressCallback(void* ptr, double dTotalToDownload, doubl
     CHTTPClient::ProgressFnStruct *progress_data = (CHTTPClient::ProgressFnStruct*) ptr;
     int64_t *bytes_transfered = (int64_t *) progress_data->pOwner;
     *bytes_transfered = dNowUploaded;
+    Activities::ProgressCurrent((uint64_t)dNowUploaded, (uint64_t)dTotalToUpload);
     return 0;
 }
 

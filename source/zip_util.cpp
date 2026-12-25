@@ -18,6 +18,7 @@
 #include "windows.h"
 #include "zip_util.h"
 #include "util.h"
+#include "activity.h"
 
 extern "C"
 {
@@ -38,12 +39,18 @@ namespace ZipUtil
         {
             int64_t *bytes_transfered = (int64_t *)client_data;
             *bytes_transfered = progress * 100000;
+            // The compress progress callback reports a 0..1 fraction scaled
+            // to the same 100000 unit ZipAddPath uses as the total.
+            Activities::ProgressCurrent((uint64_t)(*bytes_transfered), 100000);
         }
     }
 
     void callback_7zip(const char *fileName, unsigned long fileSize, unsigned fileNum, unsigned numFiles)
     {
-        sprintf(activity_message, "%s %s (%d/%d): %s", lang_strings[STR_EXTRACTING], filename_extracted, fileNum, numFiles, fileName);
+        char message[256];
+        snprintf(message, sizeof(message), "%s %s (%d/%d): %s", lang_strings[STR_EXTRACTING], filename_extracted, fileNum, numFiles, fileName);
+        sprintf(activity_message, "%s", message);
+        Activities::MessageCurrent(message);
     }
 
     int callback_rar(UINT msg, LPARAM UserData, LPARAM P1, LPARAM P2)
@@ -105,7 +112,7 @@ namespace ZipUtil
             do
             {
                 dirent = readdir(dfd);
-                if (stop_activity)
+                if (Activities::Stopped())
                     return 1;
                 if (dirent != NULL && strcmp(dirent->d_name, ".") != 0 && strcmp(dirent->d_name, "..") != 0)
                 {
@@ -121,6 +128,7 @@ namespace ZipUtil
                     }
                     else
                     {
+                        Activities::ItemCurrent(new_path);
                         sprintf(activity_message, "%s %s", lang_strings[STR_COMPRESSING], new_path);
                         ret = ZipAddFile(zf, new_path, filename_start);
                     }
@@ -140,6 +148,7 @@ namespace ZipUtil
         }
         else
         {
+            Activities::ItemCurrent(path);
             sprintf(activity_message, "%s %s", lang_strings[STR_COMPRESSING], path.c_str());
             return ZipAddFile(zf, path, filename_start);
         }
@@ -235,6 +244,7 @@ namespace ZipUtil
             }
             current_progress += len;
             bytes_transfered = current_progress;
+            Activities::ProgressCurrent((uint64_t)current_progress, (uint64_t)bytes_to_download);
 
             write_len = FS::Write(fd, buffer, len);
             if (write_len != len)
@@ -325,6 +335,7 @@ namespace ZipUtil
             extract_dir(a, e, realpathname);
         else
         {
+            Activities::ItemCurrent(pathname);
             snprintf(activity_message, 255, "%s: %s", lang_strings[STR_EXTRACTING], pathname);
             bytes_transfered = 0;
             prev_tick = Util::GetTick();
@@ -483,7 +494,7 @@ namespace ZipUtil
 
         for (;;)
         {
-            if (stop_activity)
+            if (Activities::Stopped())
                 break;
 
             ret = archive_read_next_header(a, &e);

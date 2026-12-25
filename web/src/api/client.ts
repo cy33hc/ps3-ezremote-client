@@ -256,6 +256,8 @@ export interface Settings {
   language: string;
   languages: string[];
   showHiddenFiles: boolean;
+  /** Open the activities dialog when a new web-origin activity starts. */
+  showActivityDialog: boolean;
   tempFolder: string;
   /** Transfers larger than this resume through a .part file (bytes). */
   resumeFileSize: number;

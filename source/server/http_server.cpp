@@ -1079,6 +1079,21 @@ namespace
         pthread_mutex_unlock(&g_transfer_mutex);
     }
 
+    // Progress hook for parallel partitioned downloads: keeps the transfer
+    // (and the activity UpdateTransfer feeds) moving as the pieces land.
+    struct ParallelTransferProgress
+    {
+        std::string id;
+        uint64_t base;
+        uint64_t total;
+    };
+
+    void ParallelTransferProgressFn(void *arg, uint64_t landed)
+    {
+        ParallelTransferProgress *progress = static_cast<ParallelTransferProgress *>(arg);
+        UpdateTransfer(progress->id, progress->base + landed, progress->total, "");
+    }
+
     // GET /__local__/transfer?id= — one job's progress as top-level JSON
     // (like PS4: {id, name, loaded, total, state, error}, not result-wrapped).
     // Unknown ids answer the PS4 "Unknown transfer" failure.
@@ -3452,9 +3467,10 @@ namespace
         return true;
     }
 
-    // Recursive remote→local copy with per-file tracker updates. The download
-    // goes straight to the destination path (client->Get); a failed file is
-    // removed so a retry does not mistake a partial file for complete.
+    // Recursive remote→local copy with per-file tracker updates. Large files
+    // on range-capable clients download through "<dest>.part" and resume from
+    // its size on the next run; a failed file's partial stays behind for that
+    // resume instead of being removed.
     bool CopyRemoteToLocalJob(RemoteClient *client, const CopyJob *job, const std::string &src,
                               const std::string &dest, bool is_dir, uint64_t *loaded, std::string *failed)
     {
@@ -3484,10 +3500,54 @@ namespace
         UpdateTransfer(job->id, *loaded, job->total, BaseName(src));
         int64_t size = 0;
         client->Size(src, &size);
+
+        // Same resumable path as the native UI: download through a local
+        // .part file, resuming from its size when the server honours ranges.
+        // The partial file is kept so a retry or a later run continues it.
+        // Large files go through the parallel partitioned download when the
+        // site's parallel_download_threads setting asks for it.
+        if (size > 0 && (uint64_t)size > (uint64_t)job->settings.resume_file_size && client->SupportsRange(src))
+        {
+            int ret;
+            if (job->settings.parallel_download_threads > 1)
+            {
+                // Workers stream the partitions over their own pooled
+                // connections to this site; the hook keeps the transfer bar
+                // moving as the pieces land.
+                ParallelTransferProgress progress = { job->id, *loaded, job->total };
+                ret = Actions::DownloadFileParallel(&job->settings, client, src.c_str(), dest.c_str(),
+                                                    (uint64_t)size, ParallelTransferProgressFn, &progress);
+            }
+            else
+            {
+                ret = Actions::DownloadFileResumable(client, src.c_str(), dest.c_str(), (uint64_t)size,
+                                                     job->settings.transfer_retries);
+            }
+
+            // Some clients report success after an aborted transfer, so the
+            // cancel flag decides before the result is looked at.
+            if (Activities::Stopped())
+                return false;
+
+            if (ret != 1)
+            {
+                if (!Activities::Stopped())
+                    *failed += src + ",";
+                return false;
+            }
+
+            *loaded += (uint64_t)size;
+            UpdateTransfer(job->id, *loaded, job->total, BaseName(src));
+            return true;
+        }
+
+        // Small files (or servers without range support) download straight to
+        // the destination; a failed attempt leaves nothing behind.
         if (client->Get(dest, src) == 0)
         {
             FS::Rm(dest);
-            *failed += src + ",";
+            if (!Activities::Stopped())
+                *failed += src + ",";
             return false;
         }
         if (size > 0)

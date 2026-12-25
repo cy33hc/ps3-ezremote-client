@@ -98,10 +98,13 @@ export default function App() {
   const [remoteClipboard, setRemoteClipboard] = useState<{ mode: "copy" | "cut"; items: string[] } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [activityList, setActivityList] = useState<api.Activity[]>([]);
+  const [showActivityDialog, setShowActivityDialog] = useState(true);
   const [, refreshTranslations] = useReducer((value: number) => value + 1, 0);
+  const lastActivityIdRef = useRef(0);
   const loadPreferences = useCallback(async () => {
     try {
       const loaded = await api.getSettings();
+      setShowActivityDialog(loaded.showActivityDialog);
       loadLanguage(loaded.language);
       // Translations are module state; re-render the tree once they are in.
       refreshTranslations();
@@ -277,7 +280,18 @@ export default function App() {
       // Background workers (copy/move/delete/compress/…) report separately.
       try {
         const running = await api.activities();
-        if (!cancelled) setActivityList(running);
+        if (!cancelled) {
+          setActivityList(running);
+          const newest = running[running.length - 1];
+          if (newest && newest.id !== lastActivityIdRef.current) {
+            // Seed the baseline on first poll: existing history is not news.
+            const firstPoll = lastActivityIdRef.current === 0;
+            lastActivityIdRef.current = newest.id;
+
+            // Native-initiated work is surfaced on the console only.
+            if (!firstPoll && showActivityDialog && newest.origin !== 0) setActivityOpen(true);
+          }
+        }
       } catch {
         // Nothing to show.
       }
@@ -289,7 +303,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activityOpen, authed]);
+  }, [activityOpen, authed, showActivityDialog]);
 
   // Connect the remote pane once a profile is known (and only once per failure).
   useEffect(() => {

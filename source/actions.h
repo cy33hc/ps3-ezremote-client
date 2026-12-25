@@ -91,6 +91,10 @@ static pthread_t ftp_keep_alive_thid;
 namespace Actions
 {
 
+    // Progress hook for parallel partitioned downloads: called with the
+    // aggregate landed byte count as pieces land.
+    typedef void (*ParallelProgressFn)(void *arg, uint64_t landed);
+
     // Creates the client that matches a site's URL scheme, without connecting.
     RemoteClient *CreateRemoteClient(RemoteSettings *settings);
 
@@ -112,6 +116,16 @@ namespace Actions
     void UploadFiles();
     void *DownloadFilesThread(void *argp);
     void DownloadFiles();
+    // Resumable download entry points shared with the web server (web copy
+    // jobs). Both keep the "<dest>.part" resume semantics of the native UI;
+    // the web passes its own pooled connection and site settings so a worker
+    // never connects to the wrong site. DownloadFileParallel splits the file
+    // into partitions streamed over pooled connections to `settings`, with an
+    // optional caller-side progress hook; DownloadFileResumable is the
+    // single-stream fallback.
+    int DownloadFileResumable(RemoteClient *client, const char *src, const char *dest, uint64_t total_size, int retries);
+    int DownloadFileParallel(const RemoteSettings *settings, RemoteClient *client, const char *src, const char *dest,
+                             uint64_t total_size, ParallelProgressFn progress_fn, void *progress_arg);
     void Connect();
     void Disconnect();
     void SelectAllLocalFiles();

@@ -1,10 +1,12 @@
 #include <fstream>
 #include <regex>
 #include <sys/time.h>
+#include <curl/curl.h>
 #include "common.h"
 #include "clients/remote_client.h"
 #include "clients/webdav.h"
 #include "pugixml/pugiext.hpp"
+#include "activity.h"
 #include "fs.h"
 #include "lang.h"
 #include "util.h"
@@ -213,8 +215,131 @@ std::vector<DirEntry> WebDAVClient::ListDir(const std::string &path)
     return out;
 }
 
+size_t WebDAVClient::PatchReadCallback(void *buffer, size_t size, size_t nmemb, void *userdata)
+{
+    PatchReadState *state = (PatchReadState *)userdata;
+
+    // A cancellation aborts the PATCH; the remote .part file keeps what
+    // arrived so the next attempt can resume it.
+    if (Activities::Stopped())
+        return CURL_READFUNC_ABORT;
+
+    size_t to_read = size * nmemb;
+    int bytes_read = FS::Read(state->fd, buffer, (uint32_t)to_read);
+    if (bytes_read <= 0)
+        return 0;
+
+    state->owner->AddTransferredBytes((uint64_t)bytes_read);
+    Activities::ProgressCurrent(state->owner->TransferredBytes(), state->owner->TotalBytes());
+    return (size_t)bytes_read;
+}
+
+// Ported from the PS5 client: CHTTPClient has no PATCH method, so the shared
+// curl handle is driven directly to stream the file tail as the request body.
+int WebDAVClient::PatchUpload(const std::string &inputfile, const std::string &path, uint64_t offset)
+{
+    int64_t total_size = FS::GetSize(inputfile);
+    if (total_size < 0 || offset > (uint64_t)total_size)
+    {
+        snprintf(this->response, sizeof(this->response), "%s", lang_strings[STR_FAIL_UPLOAD_MSG]);
+        return 0;
+    }
+
+    int in = FS::OpenRead(inputfile);
+    if (in < 0)
+    {
+        snprintf(this->response, sizeof(this->response), "%s", lang_strings[STR_FAIL_UPLOAD_MSG]);
+        return 0;
+    }
+
+    SetTotalBytes((uint64_t)total_size);
+    // Progress starts at the resume point so the bar shows overall progress
+    // (Put only calls this with offset > 0; 0 matches the reset defensively).
+    SetTransferredBytes(offset);
+    if (offset > 0 && FS::Seek(in, offset) < 0)
+    {
+        FS::Close(in);
+        snprintf(this->response, sizeof(this->response), "%s", lang_strings[STR_FAIL_UPLOAD_MSG]);
+        return 0;
+    }
+
+    CURL *curl = const_cast<CURL *>(client->GetCurlPointer());
+    if (curl == nullptr)
+    {
+        FS::Close(in);
+        snprintf(this->response, sizeof(this->response), "%s", lang_strings[STR_FAIL_UPLOAD_MSG]);
+        return 0;
+    }
+
+    char content_range[160];
+    snprintf(content_range, sizeof(content_range), "bytes %llu-%llu/%llu",
+             (unsigned long long)offset,
+             (unsigned long long)(total_size - 1),
+             (unsigned long long)total_size);
+
+    struct curl_slist *headers = nullptr;
+    headers = curl_slist_append(headers, content_range);
+    headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+
+    PatchReadState state;
+    state.fd = in;
+    state.owner = this;
+
+    // Clear the method flags a previous request may have left, then stream
+    // the file tail as the request body.
+    curl_easy_setopt(curl, CURLOPT_UPLOAD, 0L);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 0L);
+    curl_easy_setopt(curl, CURLOPT_POST, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 0L);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
+    std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
+    curl_easy_setopt(curl, CURLOPT_URL, encoded_url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_READFUNCTION, PatchReadCallback);
+    curl_easy_setopt(curl, CURLOPT_READDATA, &state);
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)((uint64_t)total_size - offset));
+    // The PATCH reply carries no body; drop any write target a previous
+    // request left on the handle so it cannot write through a stale callback.
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, nullptr);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, nullptr);
+    // Progress is reported by PatchReadCallback instead of the curl progress
+    // function, which would count only the tail of the file.
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+
+    curl_slist_free_all(headers);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, nullptr);
+    FS::Close(in);
+
+    if (res == CURLE_OK && HTTP_SUCCESS(status))
+    {
+        SetTransferredBytes((uint64_t)total_size);
+        Activities::ProgressCurrent(TransferredBytes(), TotalBytes());
+        return 1;
+    }
+    if (status == 400 || status == 405 || status == 409 ||
+        status == 415 || status == 501)
+    {
+        // Server does not implement partial PATCH uploads.
+        snprintf(this->response, sizeof(this->response), "%d - %s", (int)status, lang_strings[STR_UNSUPPORTED_OPERATION_MSG]);
+        return -1;
+    }
+    if (res != CURLE_OK)
+        snprintf(this->response, sizeof(this->response), "%s", curl_easy_strerror(res));
+    else
+        snprintf(this->response, sizeof(this->response), "%d - %s", (int)status, lang_strings[STR_FAIL_UPLOAD_MSG]);
+    return 0;
+}
+
 int WebDAVClient::Put(const std::string &inputfile, const std::string &path, uint64_t offset)
 {
+    // A non-zero offset means the caller is resuming a remote .part file.
+    if (offset > 0)
+        return PatchUpload(inputfile, path, offset);
+
     int64_t upload_total = FS::GetSize(inputfile);
     if (upload_total > 0)
     {

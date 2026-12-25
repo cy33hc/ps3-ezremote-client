@@ -202,7 +202,9 @@ int SmbClient::Get(const std::string &outputfile, const std::string &ppath, uint
 		return 0;
 	}
 	SetTotalBytes((uint64_t)transfer_total);
-	ResetTransferredBytes();
+	// A resumed Get continues the byte counter at the resume offset, so the
+	// progress bar reflects the whole file, not just this attempt.
+	SetTransferredBytes(offset);
 
 	struct smb2fh* in = smb2_open(smb2, path.c_str(), O_RDONLY);
 	if (in == NULL)
@@ -211,10 +213,34 @@ int SmbClient::Get(const std::string &outputfile, const std::string &ppath, uint
 		return 0;
 	}
 
-	int out = FS::Create(outputfile);
+	if (offset > 0)
+	{
+		// Resume: skip to the resume offset on the remote side.
+		if (smb2_lseek(smb2, in, (int64_t)offset, SEEK_SET, NULL) < 0)
+		{
+			sprintf(response, "%s", smb2_get_error(smb2));
+			smb2_close(smb2, in);
+			return 0;
+		}
+	}
+
+	int out;
+	if (offset > 0)
+	{
+		// Resume: keep the partial local file and append at the offset
+		// (same pattern as NfsClient::Get).
+		out = FS::OpenUpdate(outputfile);
+		if (out >= 0)
+			FS::Seek(out, offset);
+	}
+	else
+	{
+		out = FS::Create(outputfile);
+	}
 	if (out < 0)
 	{
 		sprintf(response, "%s", lang_strings[STR_FAILED]);
+		smb2_close(smb2, in);
 		return 0;
 	}
 
@@ -383,7 +409,9 @@ int SmbClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 		return 0;
 	}
 	SetTotalBytes((uint64_t)transfer_total);
-	ResetTransferredBytes();
+	// A resumed Put continues the byte counter at the resume offset, so the
+	// progress bar reflects the whole file, not just this attempt.
+	SetTransferredBytes(offset);
 
 	int in = FS::OpenRead(inputfile);
 	if (in < 0)
@@ -392,10 +420,35 @@ int SmbClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 		return 0;
 	}
 
-	struct smb2fh* out = smb2_open(smb2, path.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+	if (offset > 0 && FS::Seek(in, offset) < 0)
+	{
+		FS::Close(in);
+		sprintf(response, "%s", lang_strings[STR_FAILED]);
+		return 0;
+	}
+
+	struct smb2fh* out;
+	if (offset > 0)
+	{
+		// Resume: keep the partial remote file and write at the offset
+		// (no O_TRUNC), after seeking the local file to the same offset.
+		out = smb2_open(smb2, path.c_str(), O_WRONLY | O_CREAT);
+		if (out != NULL && smb2_lseek(smb2, out, (int64_t)offset, SEEK_SET, NULL) < 0)
+		{
+			sprintf(response, "%s", smb2_get_error(smb2));
+			smb2_close(smb2, out);
+			FS::Close(in);
+			return 0;
+		}
+	}
+	else
+	{
+		out = smb2_open(smb2, path.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+	}
 	if (out == NULL)
 	{
 		sprintf(response, "%s", smb2_get_error(smb2));
+		FS::Close(in);
 		return 0;
 	}
 

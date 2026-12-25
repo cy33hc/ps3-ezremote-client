@@ -430,11 +430,20 @@ int NfsClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 		return 0;
 	}
 	SetTotalBytes((uint64_t)transfer_total);
-	ResetTransferredBytes();
+	// A resumed Put continues the byte counter at the resume offset, so the
+	// progress bar reflects the whole file, not just this attempt.
+	SetTransferredBytes(offset);
 
 	int in = FS::OpenRead(inputfile);
 	if (in < 0)
 	{
+		sprintf(response, "%s", lang_strings[STR_FAILED]);
+		return 0;
+	}
+
+	if (offset > 0 && FS::Seek(in, offset) < 0)
+	{
+		FS::Close(in);
 		sprintf(response, "%s", lang_strings[STR_FAILED]);
 		return 0;
 	}
@@ -451,7 +460,22 @@ int NfsClient::Put(const std::string &inputfile, const std::string &ppath, uint6
 	if (ret != 0)
 	{
 		sprintf(response, "%s", nfs_get_error(nfs));
+		FS::Close(in);
 		return 0;
+	}
+
+	if (offset > 0)
+	{
+		// Resume: write at the offset on the remote side, after seeking the
+		// local file to the same offset (same pattern as NfsClient::Get).
+		ret = nfs_lseek(nfs, nfsfh, (int64_t)offset, SEEK_SET, NULL);
+		if (ret != 0)
+		{
+			sprintf(response, "%s", nfs_get_error(nfs));
+			nfs_close(nfs, nfsfh);
+			FS::Close(in);
+			return 0;
+		}
 	}
 
 	void* buff = malloc(BUF_SIZE);

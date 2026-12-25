@@ -57,6 +57,7 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
       await api.saveSettings({
         language: settings.language,
         showHiddenFiles: settings.showHiddenFiles,
+        showActivityDialog: settings.showActivityDialog,
         tempFolder: settings.tempFolder,
         resumeFileSize: Math.min(2000, Math.max(0, Number(resumeSizeMb) || 0)) * MB,
         compressedFilePath: settings.compressedFilePath,
@@ -118,6 +119,11 @@ export function SettingsDialog({ onClose, onSaved }: SettingsDialogProps) {
               <input value={settings.tempFolder} onChange={(event) => update("tempFolder", event.target.value)} className="input font-mono" />
             </Field>
             <Check label="Show hidden files" checked={settings.showHiddenFiles} onChange={(value) => update("showHiddenFiles", value)} />
+            <Check
+              label="Open the activities dialog when a new activity starts"
+              checked={settings.showActivityDialog}
+              onChange={(value) => update("showActivityDialog", value)}
+            />
           </Section>
 
           <Section title="Downloads">

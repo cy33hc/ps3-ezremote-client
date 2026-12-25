@@ -274,7 +274,7 @@ namespace CONFIG
         }
 
         snprintf(compressed_file_path, sizeof(compressed_file_path), "%s",
-                 ReadString(CONFIG_HTTP_SERVER, CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH, ""));
+                 ReadString(CONFIG_HTTP_SERVER, CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH, TMP_FOLDER_PATH));
         WriteString(CONFIG_HTTP_SERVER, CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH, compressed_file_path);
 
         for (int i = 0; i < sites.size(); i++)
@@ -415,10 +415,10 @@ namespace CONFIG
             FS::MkDirs(temp_folder);
         }
 
-        //if (!FS::FolderExists(compressed_file_path))
-        //{
-        //    FS::MkDirs(compressed_file_path);
-        //}
+        if (!FS::FolderExists(compressed_file_path))
+        {
+            FS::MkDirs(compressed_file_path);
+        }
     }
 
     void SaveLocalDirecotry(const std::string &path)

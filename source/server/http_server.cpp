@@ -60,10 +60,11 @@ namespace
     pthread_mutex_t g_request_mutex = PTHREAD_MUTEX_INITIALIZER;
 
     // Serializes site-profile access from HTTP threads: /__local__/server and
-    // /server/select mutate site_settings/last_site while remote handlers
+    // /server/select mutate site_settings/web_last_site while remote handlers
     // snapshot them outside the request mutex (REMOTE_ENDPOINTS_PLAN §5.2).
-    // The native UI also mutates these on connect/exit without this lock; it
-    // at least keeps HTTP-vs-HTTP races out, and snapshots are taken under it.
+    // The native UI also mutates site_settings on connect/exit without this
+    // lock; it at least keeps HTTP-vs-HTTP races out, and snapshots are taken
+    // under it.
     pthread_mutex_t g_site_mutex = PTHREAD_MUTEX_INITIALIZER;
 
     // A site profile copied out of site_settings. Remote handlers run without
@@ -76,15 +77,16 @@ namespace
         RemoteSettings settings = {};
     };
 
-    // Resolves a site name (empty -> last_site, like the native UI) and copies
-    // its profile under g_site_mutex. found is false for unknown sites; the
+    // Resolves a site name (empty -> web_last_site, the web UI's own
+    // selection, independent of the native UI's last_site) and copies its
+    // profile under g_site_mutex. found is false for unknown sites; the
     // caller answers Failed(200, "Unknown site").
     SiteSnapshot SnapshotSite(const char *site)
     {
         SiteSnapshot snapshot;
-        snapshot.name = (site != nullptr && site[0] != '\0') ? std::string(site) : std::string(last_site);
 
         pthread_mutex_lock(&g_site_mutex);
+        snapshot.name = (site != nullptr && site[0] != '\0') ? std::string(site) : std::string(web_last_site);
         std::map<std::string, RemoteSettings>::const_iterator it = site_settings.find(snapshot.name);
         if (it != site_settings.end())
         {
@@ -1242,11 +1244,15 @@ namespace
         json_object_object_add(result, "enableBackgroundDownload", json_object_new_boolean(0));
         json_object_object_add(result, "showActivityDialog", json_object_new_boolean(show_activity_dialog));
         json_object_object_add(result, "minimumBackgroundFileSize", json_object_new_int64(0));
-        // Resume size is stored per site on PS3; report the active site's.
-        json_object_object_add(result, "resumeFileSize",
-                               json_object_new_int64(remote_settings != nullptr
-                                                         ? remote_settings->resume_file_size
-                                                         : (int64_t)DEFAULT_RESUME_FILE_SIZE));
+        // Resume size is stored per site on PS3; report the web-selected
+        // site's value.
+        int64_t web_resume_file_size = DEFAULT_RESUME_FILE_SIZE;
+        pthread_mutex_lock(&g_site_mutex);
+        std::map<std::string, RemoteSettings>::const_iterator web_site = site_settings.find(std::string(web_last_site));
+        if (web_site != site_settings.end())
+            web_resume_file_size = web_site->second.resume_file_size;
+        pthread_mutex_unlock(&g_site_mutex);
+        json_object_object_add(result, "resumeFileSize", json_object_new_int64(web_resume_file_size));
         json_object_object_add(result, "headlessMode", json_object_new_boolean(0));
         json_object_object_add(result, "httpServerPort", json_object_new_int(http_server_port));
         json_object_object_add(result, "compressedFilePath", json_object_new_string(compressed_file_path));
@@ -1295,8 +1301,9 @@ namespace
         {
             const int64_t size = json_object_get_int64(num_obj);
             pthread_mutex_lock(&g_site_mutex);
-            if (remote_settings != nullptr)
-                remote_settings->resume_file_size = size < 0 ? DEFAULT_RESUME_FILE_SIZE : (int)size;
+            std::map<std::string, RemoteSettings>::iterator web_site = site_settings.find(std::string(web_last_site));
+            if (web_site != site_settings.end())
+                web_site->second.resume_file_size = size < 0 ? DEFAULT_RESUME_FILE_SIZE : (int)size;
             pthread_mutex_unlock(&g_site_mutex);
         }
 
@@ -1316,10 +1323,11 @@ namespace
         }
 
         CONFIG::SaveGlobalConfig();
+        CONFIG::SaveSiteConfig(std::string(web_last_site));
         return Success(connection);
     }
 
-    // GET /__local__/servers — every site profile plus the active site name.
+    // GET /__local__/servers — every site profile plus the web-selected site.
     enum MHD_Result HandleServers(struct MHD_Connection *connection)
     {
         json_object *list = json_object_new_array();
@@ -1375,8 +1383,11 @@ namespace
         for (size_t i = 0; i < http_servers.size(); i++)
             json_object_array_add(http_types, json_object_new_string(http_servers[i].c_str()));
 
+        pthread_mutex_lock(&g_site_mutex);
+        std::string active_site = web_last_site;
+        pthread_mutex_unlock(&g_site_mutex);
         json_object *result = json_object_new_object();
-        json_object_object_add(result, "active", json_object_new_string(last_site));
+        json_object_object_add(result, "active", json_object_new_string(active_site.c_str()));
         json_object_object_add(result, "sites", list);
         json_object_object_add(result, "clientTypes", types);
         json_object_object_add(result, "httpServerTypes", http_types);
@@ -1450,9 +1461,9 @@ namespace
         return Success(connection);
     }
 
-    // POST /__local__/server/select — moves the shared site selection the same
-    // way the native site combo does (windows.cpp): last_site, the localized
-    // display label, the active settings pointer and the browse directory.
+    // POST /__local__/server/select — selects the web UI's own site. The
+    // native UI keeps last_site, its settings pointer and browse directory, so
+    // the two sides can browse different sites at the same time.
     enum MHD_Result HandleSelectServer(struct MHD_Connection *connection, json_object *body)
     {
         const char *name = JsonStr(body, "name");
@@ -1466,20 +1477,10 @@ namespace
             return BadRequest(connection, "Unknown site");
         }
 
-        snprintf(last_site, sizeof(last_site), "%s", name);
-        remote_settings = &site_settings[name];
-        snprintf(remote_directory, sizeof(remote_directory), "%s", remote_settings->default_directory);
-
-        // Localized "Site N" label for the native combo, as lang.cpp builds it.
-        int num = 0;
-        char word[12];
-        if (sscanf(last_site, "%11[^ ] %d", word, &num) == 2)
-            snprintf(display_site, sizeof(display_site), "%s %d", lang_strings[STR_SITE], num);
-        else
-            snprintf(display_site, sizeof(display_site), "%s", last_site);
+        snprintf(web_last_site, sizeof(web_last_site), "%s", name);
         pthread_mutex_unlock(&g_site_mutex);
 
-        CONFIG::SaveLastSite(name);
+        CONFIG::SaveWebSite(name);
         return Success(connection);
     }
 

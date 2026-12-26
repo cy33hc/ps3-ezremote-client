@@ -26,6 +26,7 @@ char local_directory[255];
 char remote_directory[255];
 char app_ver[6];
 char last_site[32];
+char web_last_site[32];
 char display_site[32];
 std::vector<std::string> langs;
 char language[128];
@@ -349,6 +350,12 @@ namespace CONFIG
         remote_settings = &site_settings[std::string(last_site)];
         sprintf(remote_directory, "%s", remote_settings->default_directory);
 
+        // The web UI selects a site independently of the native UI's last_site.
+        sprintf(web_last_site, "%s", ReadString(CONFIG_GLOBAL, CONFIG_WEB_LAST_SITE, last_site));
+        if (site_settings.find(std::string(web_last_site)) == site_settings.end())
+            sprintf(web_last_site, "%s", last_site);
+        WriteString(CONFIG_GLOBAL, CONFIG_WEB_LAST_SITE, web_last_site);
+
         for (int i = 0; i < MAX_FAVORITE_URLS; i++)
         {
             char index[12];
@@ -476,6 +483,16 @@ namespace CONFIG
         pthread_mutex_lock(&g_config_mutex);
         OpenIniFile(CONFIG_INI_FILE);
         WriteString(CONFIG_GLOBAL, CONFIG_LAST_SITE, site.c_str());
+        WriteIniFile(CONFIG_INI_FILE);
+        CloseIniFile();
+        pthread_mutex_unlock(&g_config_mutex);
+    }
+
+    void SaveWebSite(const std::string &site)
+    {
+        pthread_mutex_lock(&g_config_mutex);
+        OpenIniFile(CONFIG_INI_FILE);
+        WriteString(CONFIG_GLOBAL, CONFIG_WEB_LAST_SITE, site.c_str());
         WriteIniFile(CONFIG_INI_FILE);
         CloseIniFile();
         pthread_mutex_unlock(&g_config_mutex);

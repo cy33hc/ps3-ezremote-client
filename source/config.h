@@ -57,6 +57,7 @@
 #define CONFIG_MAX_EDIT_FILE_SIZE "max_edit_file_size"
 
 #define CONFIG_LAST_SITE "last_site"
+#define CONFIG_WEB_LAST_SITE "web_last_site"
 
 #define CONFIG_LOCAL_DIRECTORY "local_directory"
 #define CONFIG_TMP_FOLDER_PATH "temp_folder"
@@ -127,6 +128,7 @@ extern char local_directory[255];
 extern char remote_directory[255];
 extern char app_ver[6];
 extern char last_site[32];
+extern char web_last_site[32];
 extern char display_site[32];
 extern std::vector<std::string> langs;
 extern char language[128];
@@ -151,6 +153,7 @@ namespace CONFIG
     void SaveLocalDirecotry(const std::string &path);
     void SaveSiteConfig(const std::string &site);
     void SaveLastSite(const std::string &site);
+    void SaveWebSite(const std::string &site);
     void SaveFavoriteUrl(int index, char *url);
     void SetClientType(RemoteSettings *settings);
 

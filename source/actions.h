@@ -116,13 +116,8 @@ namespace Actions
     void UploadFiles();
     void *DownloadFilesThread(void *argp);
     void DownloadFiles();
-    // Resumable download entry points shared with the web server (web copy
-    // jobs). Both keep the "<dest>.part" resume semantics of the native UI;
-    // the web passes its own pooled connection and site settings so a worker
-    // never connects to the wrong site. DownloadFileParallel splits the file
-    // into partitions streamed over pooled connections to `settings`, with an
-    // optional caller-side progress hook; DownloadFileResumable is the
-    // single-stream fallback.
+    // Resumable download entry points for web copy jobs; both keep the "<dest>.part" resume semantics.
+    // DownloadFileParallel partitions via the settings' pooled connections; DownloadFileResumable is single-stream.
     int DownloadFileResumable(RemoteClient *client, const char *src, const char *dest, uint64_t total_size, int retries);
     int DownloadFileParallel(const RemoteSettings *settings, RemoteClient *client, const char *src, const char *dest,
                              uint64_t total_size, ParallelProgressFn progress_fn, void *progress_arg);
@@ -153,20 +148,13 @@ namespace Actions
     void CreateLocalFile(char *filename);
     void CreateRemoteFile(char *filename);
 
-    // Client-parameterized remote tree operations for worker threads that
-    // must not touch RemotePool::CurrentClient() or the native activity
-    // globals (the web HTTP handlers). DeleteRemoteTree empties a folder
-    // bottom-up; CopyRemoteTree mirrors a remote tree through local staging
-    // files (only WebDAV has a server-side Copy); CopyLocalToRemoteTree
-    // uploads a local tree (the async copy_from_local job). All return false
-    // on the first failure and leave the tree partially done.
+    // Tree operations for worker threads that must not touch CurrentClient() or activity globals (web handlers).
+    // All return false on the first failure and leave the tree partially done.
     bool DeleteRemoteTree(RemoteClient *client, const std::string &path, int depth = 0);
     bool CopyRemoteTree(RemoteClient *client, const std::string &src, const std::string &dest, bool is_dir, int depth = 0);
     bool CopyLocalToRemoteTree(RemoteClient *client, const std::string &src, const std::string &dest, bool is_dir, int depth = 0);
 
-    // Downloads a remote PKG and installs it locally (web install_pkg).
-    // Synchronous on purpose: the caller owns the client. Mirrors the native
-    // DownloadAndInstallPkg without its activity/progress globals.
+    // Downloads a remote PKG and installs it locally (web install_pkg); caller owns the client.
     int InstallPkgByDownload(RemoteClient *client, const std::string &path, PKGHeader *header);
 }
 

@@ -48,10 +48,7 @@ interface FileTableProps {
   onRowDragStart?: (entry: DirEntry, event: React.DragEvent) => void;
 }
 
-/**
- * Some browsers deliver a long-press contextmenu as a plain MouseEvent, so the
- * pointer type may only be visible on the preceding pointerdown.
- */
+/** Some browsers deliver a long-press contextmenu as a plain MouseEvent; the type is on pointerdown. */
 function isTouchContextRequest(event: ReactMouseEvent): boolean {
   const native = event.nativeEvent as Partial<PointerEvent> & {
     sourceCapabilities?: { firesTouchEvents?: boolean } | null;
@@ -104,9 +101,7 @@ export function FileTable({
   const lastPointerType = useRef("");
   const suppressClickUntil = useRef(0);
   const lastTap = useRef<{ name: string; time: number } | null>(null);
-  // Touch and controller input have no Ctrl/Shift modifiers. Once a
-  // multi-selection exists, row clicks toggle within it instead of collapsing
-  // the selection to the clicked row.
+  // Touch/controller input has no Ctrl/Shift: with a multi-selection, row clicks toggle within it.
   const additiveSelectionMode = () =>
     controllerMode || lastPointerType.current === "touch" || lastPointerType.current === "pen";
 
@@ -220,10 +215,7 @@ export function FileTable({
                   if (Date.now() < suppressClickUntil.current) return;
                   const target = event.target as HTMLElement;
                   if (target !== event.currentTarget && target.closest("button, input, a, select, textarea")) return;
-                  // The PS4 browser keeps its face/shoulder buttons, so a
-                  // controller-only cursor cannot rely on a separate Open
-                  // button. A directory opens on a single click; its checkbox
-                  // remains the way to select it for bulk actions.
+                  // PS4 browser keeps its face/shoulder buttons, so directories open on a single click; checkbox selects.
                   if (controllerMode && entry.type === "dir") {
                     onOpen(entry);
                     return;

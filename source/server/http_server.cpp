@@ -53,23 +53,13 @@ namespace
     pthread_t g_server_thread;
     MHD_Daemon *g_daemon = nullptr;
 
-    // Serializes /__local__/ handler execution. libmicrohttpd may run request
-    // handlers on its internal poll threads concurrently, while the filesystem
-    // helpers (FS::Copy/Move progress globals, RmRecursive status_message) are
-    // not thread-safe, so only one POST handler runs at a time.
+    // Serializes /__local__/ handlers: libmicrohttpd runs them on poll threads and the FS helpers aren't thread-safe.
     pthread_mutex_t g_request_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-    // Serializes site-profile access from HTTP threads: /__local__/server and
-    // /server/select mutate site_settings/web_last_site while remote handlers
-    // snapshot them outside the request mutex (REMOTE_ENDPOINTS_PLAN §5.2).
-    // The native UI also mutates site_settings on connect/exit without this
-    // lock; it at least keeps HTTP-vs-HTTP races out, and snapshots are taken
-    // under it.
+    // Serializes site-profile and web_last_site access from HTTP threads; remote handlers snapshot their profile under it.
     pthread_mutex_t g_site_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-    // A site profile copied out of site_settings. Remote handlers run without
-    // the request mutex, so they must never hold a reference into the map (a
-    // concurrent /__local__/server could rewrite the entry mid-operation).
+    // Site profile copied out of site_settings; remote handlers never hold a map reference.
     struct SiteSnapshot
     {
         bool found = false;
@@ -77,10 +67,8 @@ namespace
         RemoteSettings settings = {};
     };
 
-    // Resolves a site name (empty -> web_last_site, the web UI's own
-    // selection, independent of the native UI's last_site) and copies its
-    // profile under g_site_mutex. found is false for unknown sites; the
-    // caller answers Failed(200, "Unknown site").
+    // Resolves a site name (empty -> web_last_site) and copies its profile under g_site_mutex.
+    // found is false for unknown sites; the caller answers Failed(200, "Unknown site").
     SiteSnapshot SnapshotSite(const char *site)
     {
         SiteSnapshot snapshot;
@@ -98,18 +86,11 @@ namespace
         return snapshot;
     }
 
-    // Serializes the shared pkg_info staging slot (TMP_SFO_PATH /
-    // TMP_ICON_PATH): local and remote /pkg_info extract into it and
-    // /pkg_icon serves it, while the remote handlers run outside the request
-    // mutex (plan §5.4). PS4 has the same single-slot limitation.
+    // Serializes the single pkg_info staging slot (TMP_SFO_PATH/TMP_ICON_PATH) shared by local and remote handlers.
     pthread_mutex_t g_pkg_tmp_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-    // Streaming multipart/form-data parser state for /__local__/upload (plan
-    // §4.2). libmicrohttpd feeds the body chunk by chunk; the file part is
-    // written straight to `fd`, so only a delimiter-sized carry buffer (`buf`)
-    // is ever held in memory and the body size is unbounded. The UI sends the
-    // fields before the file part, so the destination and chunk number are
-    // known when the output file is opened.
+    // Streaming multipart parser for /__local__/upload: the file part goes straight to its fd, so memory is bounded.
+    // Fields arrive before the file part, so destination and chunk number are known when the file opens.
     struct UploadParser
     {
         std::string dash; // "--" + boundary: the first boundary
@@ -144,10 +125,7 @@ namespace
         bool write_failed = false;
     };
 
-    // Per-request state for a POST: JSON bodies accumulate in `body`, while
-    // the upload route streams through `upload` instead. Freed in
-    // RequestCompleted(), which also closes an upload file left open by an
-    // aborted request (the partial file stays on disk for the resume path).
+    // Per-request state for a POST; the upload file is closed on completion (partial left for resume).
     struct RequestState
     {
         std::string body;
@@ -163,10 +141,7 @@ namespace
     // Max size of api body.
     const size_t kMaxBodySize = 2 * 1024 * 1024;
 
-    // Per-request state for a streamed file. The reader callback runs on
-    // libmicrohttpd's worker thread against its own fd (the request mutex is
-    // NOT held across a stream); the free callback closes it — and removes a
-    // temporary file — when the response is done.
+    // Per-request streamed file state; the reader runs on a libmicrohttpd thread, the free callback closes the fd.
     struct DownloadState
     {
         int fd;
@@ -274,12 +249,7 @@ namespace
     }
 
     // ---------- web UI auth (web password) ----------
-    // The password is stored encrypted in config.ini and kept here in plaintext
-    // for comparison, the way site passwords live in site_settings. Sessions
-    // are in-memory tokens handed out by POST /__local__/login: they die with
-    // the process, and any password change clears them all. g_auth_mutex
-    // serializes every access — request callbacks run on libmicrohttpd's poll
-    // threads, and the password is only ever mutated by the settings handler.
+    // Password stored encrypted; sessions are in-memory tokens cleared on any password change.
     std::string g_web_password;
     std::set<std::string> g_web_sessions;
     pthread_mutex_t g_auth_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -454,9 +424,7 @@ namespace
         return true;
     }
 
-    // Serve a file from the package's web assets directory. The buffer is
-    // copied by libmicrohttpd (RESPMEM_MUST_COPY) because the response is
-    // sent asynchronously after this handler returns.
+    // Serves a web asset; libmicrohttpd copies the buffer (RESPMEM_MUST_COPY) after this returns.
     enum MHD_Result ServeWebFile(struct MHD_Connection *connection, const std::string &path)
     {
         if (!FS::FileExists(path))
@@ -652,7 +620,7 @@ namespace
         }
     }
 
-    // ---------- /__local__/ endpoint handlers (Phase 1: file-browser core) ----------
+    // ---------- /__local__/ endpoint handlers ----------
 
     enum MHD_Result HandleList(struct MHD_Connection *connection, json_object *body)
     {
@@ -821,10 +789,7 @@ namespace
         return Success(connection);
     }
 
-    // Shared by /__local__/copy and /__local__/move. The browser cannot see the
-    // console's overwrite prompt, so existing targets are reported back as
-    // conflicts and the page asks per file; `probe` reports conflicts without
-    // touching anything.
+    // Shared by /__local__/copy and /move: existing targets are reported as conflicts; probe reports without changing.
     enum MHD_Result HandleCopyMove(struct MHD_Connection *connection, json_object *body, bool is_move)
     {
         json_object *items = JsonGet(body, "items");
@@ -950,10 +915,7 @@ namespace
         return ret;
     }
 
-    // POST /__local__/login — {password}. On success hands out a session
-    // cookie. A wrong password answers 200 with a failed envelope so the
-    // sign-in screen shows the message; a 401 here would trip the client's
-    // session-expired handler and mask it as "Session expired".
+    // POST /__local__/login — {password} hands out a session cookie; failures answer 200 with a failed envelope.
     enum MHD_Result HandleLogin(struct MHD_Connection *connection, json_object *body)
     {
         LoadWebPassword();
@@ -1002,11 +964,8 @@ namespace
                                   "Set-Cookie", SessionCookieValue("", 0).c_str());
     }
 
-    // ---------- web transfer tracker (REMOTE_ENDPOINTS_PLAN R0) ----------
-    // Progress records for cross-pane copies: /__remote__/copy_from_local (R3)
-    // starts a job on a worker thread, returns an id and the UI polls
-    // GET /__local__/transfer?id= every 400 ms until the state leaves
-    // "running". M6's /__local__/copy_from_remote reuses the same table.
+    // ---------- web transfer tracker ----------
+    // Progress records for cross-pane copies; /__local__/transfer?id= is polled every 400 ms until the state leaves running.
     struct WebTransfer
     {
         std::string name;
@@ -1022,10 +981,7 @@ namespace
     std::map<std::string, WebTransfer> g_transfers;
     unsigned long g_transfer_seq = 0; // guarded by g_transfer_mutex
 
-    // Registers a new running job and returns its id. Keeps the table bounded
-    // by dropping finished jobs once more than 32 have piled up; the newest
-    // finished job is kept so a poll right after registering never races its
-    // own entry away.
+    // Registers a running job and returns its id; finished jobs are dropped beyond 32 (newest kept).
     std::string NewTransferId()
     {
         pthread_mutex_lock(&g_transfer_mutex);
@@ -1096,9 +1052,7 @@ namespace
         UpdateTransfer(progress->id, progress->base + landed, progress->total, "");
     }
 
-    // GET /__local__/transfer?id= — one job's progress as top-level JSON
-    // (like PS4: {id, name, loaded, total, state, error}, not result-wrapped).
-    // Unknown ids answer the PS4 "Unknown transfer" failure.
+    // GET /__local__/transfer?id= — one job's progress as top-level JSON.
     enum MHD_Result HandleTransfer(struct MHD_Connection *connection)
     {
         const std::string id = GetQueryParam(connection, "id");
@@ -1126,13 +1080,10 @@ namespace
         return ret;
     }
 
-    // ---------- activities (Phase 4): tracker view for the web UI ----------
-    // The native dialog and the browser read the same tracker; the frontend's
-    // Activity interface (web/src/api/client.ts) is the contract reference.
+    // ---------- activities: tracker view for the web UI ----------
+    // Same tracker as the native dialog; web/src/api/client.ts defines the Activity shape.
 
-    // GET /__local__/activities — bare JSON array (the UI reads it directly).
-    // json-c 0.11 has no uint64 constructors; int64 covers every realistic
-    // byte count exactly in JS doubles.
+    // GET /__local__/activities — bare JSON array; uint64 is emitted as int64 (json-c 0.11 has no uint64).
     enum MHD_Result HandleActivities(struct MHD_Connection *connection)
     {
         std::vector<Activity> list = Activities::Snapshot();
@@ -1143,9 +1094,7 @@ namespace
         {
             json_object *item = json_object_new_object();
             json_object_object_add(item, "id", json_object_new_int64((int64_t)list[i].id));
-            // Numeric kind/state/origin: stable across languages; each UI maps
-            // them to its own translated labels. The *Name fields stay for
-            // logs and debugging.
+            // Numeric kind/state/origin; *Name fields are for debugging.
             json_object_object_add(item, "kind", json_object_new_int(list[i].kind));
             json_object_object_add(item, "kindName", json_object_new_string(Activities::KindName(list[i].kind)));
             json_object_object_add(item, "state", json_object_new_int(list[i].state));
@@ -1179,9 +1128,7 @@ namespace
         return ret;
     }
 
-    // POST /__local__/activities/cancel — {id}. Workers poll
-    // Activities::Stopped() inside their transfer loops, so cancelling from
-    // the browser stops native threads too, and vice versa.
+    // POST /__local__/activities/cancel — {id}; workers poll Stopped(), so cancel works from either UI.
     enum MHD_Result HandleActivitiesCancel(struct MHD_Connection *connection, json_object *body)
     {
         json_object *jid = JsonGet(body, "id");
@@ -1211,7 +1158,7 @@ namespace
         return ret;
     }
 
-    // ---------- /__local__/ M2: language, settings, sites, favorites (§4.1) ----------
+    // ---------- /__local__/ language, settings, sites, favorites ----------
 
     // GET /__local__/lang — the console's current language.
     enum MHD_Result HandleLang(struct MHD_Connection *connection)
@@ -1224,10 +1171,7 @@ namespace
         return ret;
     }
 
-    // GET /__local__/settings — the UI's Settings object. Fields that exist
-    // only on PS4 (debrid, background downloads, headless) are reported
-    // off/zero; PS3 has no equivalent. The activity dialog preference and the
-    // web password are real.
+    // GET /__local__/settings — the UI's Settings object; PS4-only fields report off/zero.
     enum MHD_Result HandleGetSettings(struct MHD_Connection *connection)
     {
         json_object *result = json_object_new_object();
@@ -1271,9 +1215,7 @@ namespace
         return ret;
     }
 
-    // POST /__local__/settings — applies the fields PS3 has and persists them.
-    // PS4-only fields (debrid keys, headless, background downloads, session
-    // timeout, server port) are ignored.
+    // POST /__local__/settings — applies PS3 fields and persists them; PS4-only fields are ignored.
     enum MHD_Result HandleSaveSettings(struct MHD_Connection *connection, json_object *body)
     {
         const char *text = JsonStr(body, "language");
@@ -1307,9 +1249,7 @@ namespace
             pthread_mutex_unlock(&g_site_mutex);
         }
 
-        // An explicit empty string clears the password; omitting the field
-        // keeps the stored one. Any change invalidates every session, this
-        // one included — the UI reloads and signs in again.
+        // Empty string clears the web password; any change invalidates all sessions.
         if (JsonGet(body, "webPassword") != nullptr)
         {
             const char *password = JsonStr(body, "webPassword");
@@ -1351,9 +1291,7 @@ namespace
             json_object_object_add(item, "transferRetries", json_object_new_int(setting.transfer_retries));
             json_object_object_add(item, "parallelDownloadThreads", json_object_new_int(setting.parallel_download_threads));
 
-            // Same probe as the PS4 server: CreateRemoteClient only constructs
-            // the client (no connection), so this is cheap. Sites without a
-            // server URL report no supported actions.
+            // Same probe as PS4: CreateRemoteClient only constructs the client, so it's cheap.
             uint32_t capabilities = 0;
             if (strlen(setting.server) > 0)
             {
@@ -1461,9 +1399,7 @@ namespace
         return Success(connection);
     }
 
-    // POST /__local__/server/select — selects the web UI's own site. The
-    // native UI keeps last_site, its settings pointer and browse directory, so
-    // the two sides can browse different sites at the same time.
+    // POST /__local__/server/select — selects the web UI's own site; the native UI's selection is untouched.
     enum MHD_Result HandleSelectServer(struct MHD_Connection *connection, json_object *body)
     {
         const char *name = JsonStr(body, "name");
@@ -1563,7 +1499,7 @@ namespace
         return Success(connection);
     }
 
-    // ---------- /__local__/ M3: streaming downloads (§4.2) ----------
+    // ---------- /__local__/ streaming downloads ----------
 
     void FreeDownloadState(DownloadState *state)
     {
@@ -1573,10 +1509,7 @@ namespace
         delete state;
     }
 
-    // MHD contract: return the bytes written, or the END_* constants — 0 is
-    // NOT allowed in internal polling mode (it would busy-wait). The daemon
-    // always passes an exact size, so MHD stops at `size` bytes and the
-    // END_OF_STREAM path only triggers if the file shrank mid-stream.
+    // MHD contract: return bytes written, or the END_* constants (0 is invalid in internal polling mode).
     ssize_t DownloadReader(void *cls, uint64_t pos, char *buf, size_t max)
     {
         DownloadState *state = static_cast<DownloadState *>(cls);
@@ -1597,10 +1530,7 @@ namespace
         FreeDownloadState(static_cast<DownloadState *>(cls));
     }
 
-    // Parses a single "bytes=" range into inclusive [start, end] (end clamped
-    // to the file). Returns false when there is no usable range, in which
-    // case the whole body is sent. MHD leaves range interpretation to the
-    // application (see the microhttpd.h header comment).
+    // Parses a single "bytes=" range into inclusive [start, end]; false when there is no usable range.
     bool ParseRange(const char *header, uint64_t size, uint64_t &start, uint64_t &end)
     {
         if (header == nullptr || size == 0)
@@ -1662,9 +1592,7 @@ namespace
         return ret;
     }
 
-    // Queues a streamed response with the shared download headers. `state` is
-    // handed to `reader`/`free_cb` and lives until MHD is done with the body;
-    // on failure the state is freed here.
+    // Queues a streamed response with the shared download headers; state lives until MHD is done.
     enum MHD_Result QueueDownload(struct MHD_Connection *connection,
                                   void *state,
                                   MHD_ContentReaderCallback reader,
@@ -1748,10 +1676,7 @@ namespace
         return MHD_YES;
     }
 
-    // GET /__local__/downloadMultiple?items=…&toFilename= — zips the selected
-    // files into a temp archive, streams it, then deletes it (plan §4.2:
-    // temp-file-first; true streaming zip is much harder). PS3 has no
-    // activity tracker yet, so there is no cancellation mid-zip.
+    // GET /__local__/downloadMultiple — zips the selection into a temp archive, streams it, deletes it.
     enum MHD_Result HandleDownloadMultiple(struct MHD_Connection *connection)
     {
         ItemCollector collector;
@@ -1836,12 +1761,9 @@ namespace
         return SendJson(connection, MHD_HTTP_OK, body);
     }
 
-    // ---------- /__local__/ M4: package & archive operations (plan §4.3) ----------
+    // ---------- /__local__/ package & archive operations ----------
 
-    // Recursively collects the .pkg files under a selected path. PS4 also
-    // installs packages nested in archives; PS3's ZipUtil cannot enumerate
-    // archive contents without extracting, so folders are walked for .pkg
-    // files only (same as the native Install action).
+    // Recursively collects .pkg files under the selection (PS3 can't enumerate archive contents).
     void CollectInstallPaths(const std::string &path, std::vector<std::string> *out, int depth = 0)
     {
         if (depth > 64)
@@ -1868,11 +1790,7 @@ namespace
         }
     }
 
-    // POST /__local__/install — {items:[paths]}. Queues every package through
-    // INSTALLER::InstallLocalPkg, exactly like the native Install action: the
-    // package file is moved into the install task folder and a system task is
-    // queued; the request answers once everything is queued (synchronous per
-    // plan §2).
+    // POST /__local__/install — queues every package through INSTALLER::InstallLocalPkg (like the native Install).
     enum MHD_Result HandleInstall(struct MHD_Connection *connection, json_object *body)
     {
         json_object *items = JsonGet(body, "items");
@@ -1889,9 +1807,7 @@ namespace
             CollectInstallPaths(item, &targets);
         }
 
-        // Web-initiated install. PS3's InstallLocalPkg is fire-and-forget
-        // (PDB creation, no wait loop), so there is no hand-off phase that
-        // would need SetCancellable(false).
+        // InstallLocalPkg is fire-and-forget, so there is no hand-off to keep cancellable.
         Activities::Guard activity(ACTIVITY_INSTALL, STR_INSTALLING, ACTIVITY_WEB);
 
         std::string failed_items;
@@ -1959,19 +1875,14 @@ namespace
         return ret;
     }
 
-    // POST /__local__/pkg_info — {item} → {params:{}, hasIcon}. Extracts
-    // PARAM.SFO/ICON0.PNG from a local PKG (decrypting when needed, see
-    // installer.cpp) and parses the SFO. Like PS4 the response is NOT wrapped
-    // in "result": the UI reads both fields off the top level.
+    // POST /__local__/pkg_info — extracts PARAM.SFO/ICON0.PNG and parses the SFO; response is top-level.
     enum MHD_Result HandlePkgInfo(struct MHD_Connection *connection, json_object *body)
     {
         const char *path = JsonStr(body, "item");
         if (path == nullptr)
             return BadRequest(connection, "Required item parameter missing");
 
-        // Reading PARAM.SFO/ICON0 out of a (potentially large) package:
-        // registered so a slow read is visible instead of looking like a hung
-        // page.
+        // Registered so a slow read shows as an activity instead of a hung page.
         Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB);
 
         pthread_mutex_lock(&g_pkg_tmp_mutex);
@@ -1992,9 +1903,7 @@ namespace
         return ret;
     }
 
-    // GET /__local__/pkg_icon — the icon extracted by the most recent
-    // /pkg_info call (like PS4, the query parameter is ignored). ServeWebFile
-    // maps the .png suffix to image/png and 404s when the icon is absent.
+    // GET /__local__/pkg_icon — the icon from the most recent pkg_info (query parameter ignored).
     enum MHD_Result HandlePkgIcon(struct MHD_Connection *connection)
     {
         pthread_mutex_lock(&g_pkg_tmp_mutex);
@@ -2003,10 +1912,7 @@ namespace
         return ret;
     }
 
-    // POST /__local__/compress — {items, destination, compressedFilename}.
-    // Zips the selected paths into the destination folder (falling back to
-    // the configured compressed-files folder, then the temp folder) and
-    // leaves the archive on disk.
+    // POST /__local__/compress — zips items into the destination (fallback compressed/temp folder).
     enum MHD_Result HandleCompress(struct MHD_Connection *connection, json_object *body)
     {
         json_object *items = JsonGet(body, "items");
@@ -2081,10 +1987,7 @@ namespace
         return Success(connection);
     }
 
-    // POST /__local__/extract — {item, destination, folderName}. Extracts the
-    // archive into destination/folderName. PS3's ZipUtil has no "unsupported
-    // format" case (libarchive opens every format it can), so failures
-    // collapse into one message.
+    // POST /__local__/extract — extracts into destination/folderName; all failures collapse into one message.
     enum MHD_Result HandleExtract(struct MHD_Connection *connection, json_object *body)
     {
         const char *item = JsonStr(body, "item");
@@ -2119,20 +2022,8 @@ namespace
         return Success(connection);
     }
 
-    // ---------- /__local__/ M5: chunked upload (plan §4.2) ----------
-    //
-    // The web UI (App.tsx uploadFiles) POSTs each file as 1 MB
-    // multipart/form-data chunks carrying the fields destination, _chunkSize,
-    // _chunkNumber, _totalSize and the file part; an interrupted upload is
-    // resumed from /uploadResumeSize. libmicrohttpd does not parse multipart,
-    // so a small streaming parser (UploadParser) consumes the body chunk by
-    // chunk and writes the file part straight to its fd: only a
-    // delimiter-sized carry buffer is ever held in memory, so the body size
-    // is unbounded. Chunk 0 recreates the file, later chunks first truncate
-    // it back to their start offset so the append lands where the chunk
-    // belongs (PS4 ref 4185-4392). Chunked uploads are not registered as
-    // activities, so there is no cancellation mid-upload; an aborted upload
-    // leaves its partial file behind for the resume path.
+    // ---------- /__local__/ chunked upload ----------
+    // Multipart chunks stream to the file's fd; chunk 0 recreates, later chunks truncate; aborted uploads resume.
 
     static int HexDigit(char c)
     {
@@ -2173,10 +2064,7 @@ namespace
         return true;
     }
 
-    // Pulls name/filename/filename* out of a part's Content-Disposition
-    // header line: "Content-Disposition: form-data; name=...; filename=...".
-    // The type token before the first ';' is skipped; quoted values run to
-    // their closing quote, so they may contain '=' or ';'.
+    // Parses name/filename from a Content-Disposition line; quoted values may contain '=' or ';'.
     static bool ParseDisposition(const std::string &headers, std::string *name,
                                  std::string *filename, std::string *filename_ext)
     {
@@ -2293,9 +2181,7 @@ namespace
         up->sep = "\r\n" + up->dash;
     }
 
-    // Records a completed non-file field. The UI sends destination and the
-    // chunk fields before the file part; _totalSize and unknown fields are
-    // accepted and ignored (PS3 has no progress tracker).
+    // Records a completed non-file field; the chunk fields arrive before the file part.
     static void DispatchUploadField(UploadParser *up)
     {
         if (up->field_name == "destination")
@@ -2313,11 +2199,7 @@ namespace
         }
     }
 
-    // Opens the chunk's output file under the request mutex (an FS mutation,
-    // like the other POST handlers). Chunk 0 recreates the file; a later
-    // chunk truncates it back to its start offset first so the append lands
-    // where the chunk belongs. A missing/short/untrimmable file means the
-    // partial data no longer matches this chunk (the page restarts it).
+    // Opens the chunk's output under the request mutex: chunk 0 recreates, later chunks truncate to their start.
     static void OpenUploadFile(UploadParser *up)
     {
         pthread_mutex_lock(&g_request_mutex);
@@ -2364,9 +2246,7 @@ namespace
             up->write_failed = true;
     }
 
-    // Consumes as much of the carry buffer as the current state allows. The
-    // BODY state keeps back sep.size()-1 bytes so a separator split across
-    // chunks is never written to the file; everything else streams through.
+    // Consumes the carry buffer by state; BODY keeps back sep.size()-1 bytes so a split separator is never written.
     static void UploadProcess(UploadParser *up)
     {
         while (!up->done && !up->parse_error)
@@ -2390,11 +2270,7 @@ namespace
 
             if (up->state == UploadParser::AFTER_SEP)
             {
-                // Just consumed "--boundary" (first boundary) or
-                // "\r\n--boundary" (part separator); "--" closes the
-                // multipart, CRLF starts the next part. A 1-byte chunk may
-                // leave the decision to the next call, so this is a state
-                // and not an inline look-ahead.
+                // After a boundary/separator: "--" closes, CRLF starts the next part; a split can leave the decision to the next call.
                 if (up->buf.size() < 2)
                     return;
                 if (up->buf.compare(0, 2, "--") == 0)
@@ -2537,8 +2413,7 @@ namespace
         UploadProcess(up);
     }
 
-    // Final call of an upload request: close the file and answer. The state
-    // decides which response the page expects (plan §4.2 / PS4 ref 4185+).
+    // Final call of an upload request: closes the file and answers.
     enum MHD_Result HandleUploadFinal(struct MHD_Connection *connection, UploadParser *up)
     {
         if (up->fd >= 0)
@@ -2583,17 +2458,11 @@ namespace
         }
     }
 
-    // ---------- /__remote__/ endpoints (REMOTE_ENDPOINTS_PLAN R1) ----------
-    // Navigation and mutations on the active (or named) site. They run outside
-    // the global request mutex (see HandlePost), hold a pooled client for
-    // their own work only, and never touch the native UI's globals. Response
-    // shapes and error strings match PS4 (plan §2/§5.10).
+    // ---------- /__remote__/ endpoints ----------
+    // Navigation/mutations on the active (or named) site; response shapes and errors match PS4.
 
-    // Shared prologue: resolves the site and checks out a pooled client for
-    // this request (never RemotePool::CurrentClient(), which would share the
-    // native UI's browsing client). On failure the error response is queued
-    // here and nullptr is returned; the caller's `held` keeps the connection
-    // checked out of the pool until it goes out of scope.
+    // Shared prologue: resolves the site and checks out a pooled client (never CurrentClient()).
+    // On failure queues the error and returns nullptr; `held` keeps the connection until it goes out of scope.
     RemoteClient *AcquireRemoteClient(struct MHD_Connection *connection,
                                       const SiteSnapshot &site,
                                       std::shared_ptr<RemoteClient> *held)
@@ -2613,13 +2482,8 @@ namespace
         return held->get();
     }
 
-    // Folder probe for the copy/move fallback: lists the item's parent folder
-    // and looks the item up by name. The parent's listing is the only
-    // authoritative source — a client's ListDir on a file path can fall back
-    // to the parent directory (FTP: the CWD fails but the LIST still runs),
-    // and stat-based sizes are unreliable for folders (NFS). A path missing
-    // from its parent's listing (or an unreadable parent) probes as a file,
-    // so the transfer simply fails without touching anything.
+    // Folder probe: lists the item's parent and matches by name. A missing path probes as a file.
+    // (ListDir on a missing path can fall back to the parent; stat sizes are unreliable for folders.)
     bool RemoteProbeIsDir(RemoteClient *client, const std::string &path)
     {
         const std::string name = BaseName(path);
@@ -2708,9 +2572,7 @@ namespace
         return ret;
     }
 
-    // POST /__remote__/disconnect — {site?}: closes the site's idle pooled
-    // connections. The native UI's own browsing client (remoteclient) is left
-    // alone; workers currently holding a pooled client finish first.
+    // POST /__remote__/disconnect — closes the site's idle pooled connections; the native client is left alone.
     enum MHD_Result HandleRemoteDisconnect(struct MHD_Connection *connection, json_object *body)
     {
         const SiteSnapshot site = SnapshotSite(JsonStr(body, "site"));
@@ -2758,9 +2620,7 @@ namespace
         return Success(connection);
     }
 
-    // POST /__remote__/remove — {site?,files:[],dirs:[]}. Files go through
-    // Delete, folders through the recursive DeleteRemoteTree walk (the walk
-    // checks the tracker's stop flag, so a cancel unwinds mid-tree).
+    // POST /__remote__/remove — files via Delete, folders via the recursive tree walk (cancel unwinds mid-tree).
     enum MHD_Result HandleRemoteRemove(struct MHD_Connection *connection, json_object *body)
     {
         json_object *files = JsonGet(body, "files");
@@ -2824,9 +2684,7 @@ namespace
         return Success(connection);
     }
 
-    // POST /__remote__/newfile — {site?,path}: an empty file on the remote
-    // site, staged through a uniquely named local temp file (the fixed PS4
-    // name would collide between concurrent requests, plan §2).
+    // POST /__remote__/newfile — creates an empty file via a uniquely named local temp file.
     enum MHD_Result HandleRemoteNewFile(struct MHD_Connection *connection, json_object *body)
     {
         const char *path = JsonStr(body, "path");
@@ -2920,9 +2778,7 @@ namespace
         return Success(connection);
     }
 
-    // POST /__remote__/copy — {site?,items:[paths],dest}. Only WebDAV has a
-    // server-side Copy; every other writable client falls back to the
-    // recursive Get+Put walk (Actions::CopyRemoteTree), per plan §2.
+    // POST /__remote__/copy — only WebDAV has server-side Copy; others fall back to the Get+Put walk.
     enum MHD_Result HandleRemoteCopy(struct MHD_Connection *connection, json_object *body)
     {
         json_object *items = JsonGet(body, "items");
@@ -3049,11 +2905,7 @@ namespace
 
     // ---------- /__remote__/ R2: archives & package view ----------
 
-    // POST /__remote__/extract — {site?,item,destination,folderName}: extracts
-    // an archive that lives on the remote site into a local folder, through
-    // the same libarchive path as the local endpoint (with a remote client).
-    // Like M4's local extract this is registered as a web-origin activity,
-    // cancellable from either UI.
+    // POST /__remote__/extract — extracts a remote archive to a local folder (web-origin activity, cancellable).
     enum MHD_Result HandleRemoteExtract(struct MHD_Connection *connection, json_object *body)
     {
         const char *item = JsonStr(body, "item");
@@ -3092,10 +2944,7 @@ namespace
         return Success(connection);
     }
 
-    // POST /__remote__/pkg_info — {site?,path} → {params:{},hasIcon}. Same
-    // staging slot as the local endpoint (g_pkg_tmp_mutex, plan §5.4); like
-    // PS4 the response is NOT wrapped in "result". Registered as an activity:
-    // reading the package can mean a full remote download.
+    // POST /__remote__/pkg_info — same staging slot as the local endpoint; response top-level; runs as an activity.
     enum MHD_Result HandleRemotePkgInfo(struct MHD_Connection *connection, json_object *body)
     {
         const char *path = JsonStr(body, "path");
@@ -3128,9 +2977,7 @@ namespace
         return ret;
     }
 
-    // GET /__remote__/pkg_icon?t= — the icon extracted by the most recent
-    // pkg_info call (remote or local; like PS4 the query is ignored). The
-    // local /__local__/pkg_icon serves the same slot.
+    // GET /__remote__/pkg_icon — the icon from the most recent pkg_info (shared slot with /__local__/).
     enum MHD_Result HandleRemotePkgIcon(struct MHD_Connection *connection)
     {
         pthread_mutex_lock(&g_pkg_tmp_mutex);
@@ -3141,9 +2988,7 @@ namespace
 
     // ---------- /__remote__/ R3: install & async copy ----------
 
-    // True when `path` is listed in its parent folder. The parent's listing
-    // is the only authoritative source: a client's ListDir on a missing path
-    // can fall back to the current directory (FTP) and leak its siblings.
+    // True when path is listed in its parent (ListDir on a missing path can leak siblings).
     bool RemotePathExists(RemoteClient *client, const std::string &path)
     {
         const std::string name = BaseName(path);
@@ -3166,9 +3011,7 @@ namespace
         return false;
     }
 
-    // Collects installable packages under a remote path: the path itself when
-    // it is a .pkg, otherwise a recursive walk for .pkg files. PS3 has no
-    // archive-install machinery, so archives are not unpacked.
+    // Collects installable packages under a remote path (direct .pkg or recursive walk).
     void CollectRemotePkgPaths(RemoteClient *client, const std::string &path,
                                std::vector<std::string> *out, int depth)
     {
@@ -3181,9 +3024,7 @@ namespace
             return;
         }
 
-        // Only the top-level path is unverified (children come from a valid
-        // listing); a missing folder would otherwise leak the parent listing
-        // through FTP's ListDir fallback and install unrelated .pkg siblings.
+        // Only the top-level path is unverified; a missing folder must not leak its siblings via FTP.
         if (depth == 0 && !RemotePathExists(client, path))
             return;
 
@@ -3200,12 +3041,8 @@ namespace
         }
     }
 
-    // POST /__remote__/install_pkg — {site?,path,size?}: installs a remote
-    // package on the console. Synchronous by plan decision; registered as a
-    // web-origin activity so both UIs see it and can cancel it (the download
-    // inside InstallPkgByDownload polls Stopped()). PS3 has no archive-install
-    // machinery, so only direct .pkg files (or .pkg files inside a folder) are
-    // installed.
+    // POST /__remote__/install_pkg — installs a remote package (web-origin activity, cancellable).
+    // Only direct .pkg files or .pkg files inside a folder are installed.
     enum MHD_Result HandleRemoteInstallPkg(struct MHD_Connection *connection, json_object *body)
     {
         const char *path = JsonStr(body, "path");
@@ -3248,9 +3085,7 @@ namespace
             int ret = 0;
             if (site.settings.enable_bd)
             {
-                // Anonymous WebDAV/HTTP sites can hand the URL to the
-                // console's package queue instead of downloading first, like
-                // the native background-download path.
+                // Anonymous WebDAV/HTTP sites can hand the URL to the console's package queue.
                 const std::string url = INSTALLER::getRemoteUrl(client, site.settings, targets[i], true);
                 if (!url.empty() && INSTALLER::InstallRemotePkg(url, &header) != 0)
                     ret = 1;
@@ -3277,9 +3112,7 @@ namespace
         return Success(connection);
     }
 
-    // Copy job for the async local→remote copy (copy_from_local). The worker
-    // owns its own pooled client; the handler owns the job until the thread
-    // starts.
+    // Copy job for the async local->remote copy; the worker owns its pooled client.
     struct CopyItem
     {
         std::string path;
@@ -3468,10 +3301,7 @@ namespace
         return true;
     }
 
-    // Recursive remote→local copy with per-file tracker updates. Large files
-    // on range-capable clients download through "<dest>.part" and resume from
-    // its size on the next run; a failed file's partial stays behind for that
-    // resume instead of being removed.
+    // Recursive remote->local copy with tracker updates; large range-capable files resume through <dest>.part.
     bool CopyRemoteToLocalJob(RemoteClient *client, const CopyJob *job, const std::string &src,
                               const std::string &dest, bool is_dir, uint64_t *loaded, std::string *failed)
     {
@@ -3502,19 +3332,14 @@ namespace
         int64_t size = 0;
         client->Size(src, &size);
 
-        // Same resumable path as the native UI: download through a local
-        // .part file, resuming from its size when the server honours ranges.
-        // The partial file is kept so a retry or a later run continues it.
-        // Large files go through the parallel partitioned download when the
-        // site's parallel_download_threads setting asks for it.
+        // Resumable path like the native UI: <dest>.part kept for retry; large files use the parallel download
+        // when the site's parallel_download_threads allows.
         if (size > 0 && (uint64_t)size > (uint64_t)job->settings.resume_file_size && client->SupportsRange(src))
         {
             int ret;
             if (job->settings.parallel_download_threads > 1)
             {
-                // Workers stream the partitions over their own pooled
-                // connections to this site; the hook keeps the transfer bar
-                // moving as the pieces land.
+                // Workers stream partitions over pooled connections; the hook keeps the transfer bar moving.
                 ParallelTransferProgress progress = { job->id, *loaded, job->total };
                 ret = Actions::DownloadFileParallel(&job->settings, client, src.c_str(), dest.c_str(),
                                                     (uint64_t)size, ParallelTransferProgressFn, &progress);
@@ -3563,9 +3388,7 @@ namespace
         std::string failed_items;
         uint64_t loaded = 0;
 
-        // The async job is a web-origin activity; UpdateTransfer also feeds
-        // the tracker through the id stored below, so both UIs see the same
-        // progress and either can cancel it.
+        // Web-origin activity; UpdateTransfer feeds the tracker via the stored id, so either UI can cancel.
         Activities::Guard activity(ACTIVITY_COPY,
                                    job->to_remote ? STR_UPLOADING : STR_DOWNLOADING,
                                    ACTIVITY_WEB, ACTIVITY_REMOTE);
@@ -3651,12 +3474,8 @@ namespace
         return nullptr;
     }
 
-    // POST /__remote__/copy_from_local — {site?,items,dest,overwrite,skip}:
-    // async local→remote copy. When !overwrite, destination conflicts are
-    // probed first and answered as {id:"",conflicts:[targetPaths]} without
-    // starting a job; otherwise a worker thread starts and the response is
-    // {id,conflicts:[]}. The UI polls /__local__/transfer?id= every 400 ms
-    // until the state leaves "running".
+    // POST /__remote__/copy_from_local — async local->remote copy; conflicts are probed first when !overwrite.
+    // Response {id, conflicts}; the UI polls /__local__/transfer?id= until the state leaves running.
     enum MHD_Result HandleRemoteCopyFromLocal(struct MHD_Connection *connection, json_object *body)
     {
         json_object *items = JsonGet(body, "items");
@@ -3741,12 +3560,9 @@ namespace
         return ret;
     }
 
-    // ---------- /__local__/ M6: copy_from_remote, download_url ----------
+    // ---------- /__local__/ copy_from_remote, download_url ----------
 
-    // POST /__local__/copy_from_remote — {site?,items,dest,overwrite,skip}:
-    // async remote→local copy (same job/tracker shape as copy_from_local,
-    // reversed). Dispatched outside the request mutex because the conflict
-    // probe does remote I/O.
+    // POST /__local__/copy_from_remote — async remote->local copy (same job/tracker shape, reversed).
     enum MHD_Result HandleLocalCopyFromRemote(struct MHD_Connection *connection, json_object *body)
     {
         json_object *items = JsonGet(body, "items");
@@ -3852,9 +3668,7 @@ namespace
         return true;
     }
 
-    // Worker for a plain-URL download (the UI's download_url dialog): splits
-    // the URL, downloads it to dest, retrying on failure. Runs detached
-    // because a large file must not block the HTTP thread.
+    // Worker for a plain-URL download; detached so a large file doesn't block the HTTP thread.
     struct UrlDownloadJob
     {
         std::string url;
@@ -3866,9 +3680,7 @@ namespace
     {
         UrlDownloadJob *job = static_cast<UrlDownloadJob *>(argp);
 
-        // Web-origin download. The BaseClient progress callback feeds the
-        // tracker through ProgressCurrent; CHTTPClient does not poll the stop
-        // flag mid-transfer, so cancellation takes effect between retries.
+        // Web-origin download; progress feeds the tracker, cancellation takes effect between retries.
         Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB, ACTIVITY_LOCAL);
 
         std::string host;
@@ -3897,13 +3709,8 @@ namespace
         return nullptr;
     }
 
-    // POST /__local__/download_url — {url,dest,use_alldebrid,use_realdebrid,
-    // retries?,num_of_threads?}: downloads a plain HTTP(S) URL to the local
-    // file `dest` (the UI sends the full target path). PS3 has no debrid and
-    // no parallel URL downloader, so those options are ignored and the
-    // download runs detached (the UI does not poll a transfer for it); the
-    // worker is registered as a web-origin activity, cancellable between
-    // retries.
+    // POST /__local__/download_url — downloads a plain URL to a local file; debrid/parallel options are ignored.
+    // Registered as a web-origin activity, cancellable between retries.
     enum MHD_Result HandleDownloadUrl(struct MHD_Connection *connection, json_object *body)
     {
         const char *url = JsonStr(body, "url");
@@ -3942,9 +3749,7 @@ namespace
     {
         if (strcmp(url, "/__remote__/pkg_icon") == 0)
             return HandleRemotePkgIcon(connection);
-        // /__remote__/download was removed (decision 2026-12-25) together
-        // with its R0 streaming machinery; unknown paths stay 404 instead of
-        // falling through to the web assets.
+        // /__remote__/download was removed (2026-12-25); unknown paths stay 404.
         return SendText(connection, MHD_HTTP_NOT_FOUND, "Not Found", "text/plain");
     }
 
@@ -3995,9 +3800,7 @@ namespace
                 return SendText(connection, MHD_HTTP_METHOD_NOT_ALLOWED,
                                 "Method Not Allowed", "text/plain");
 
-            // Queue the reply first, then ask ServerThread to shut the daemon
-            // down. Stop() must not be called here: it waits for ServerThread,
-            // which in turn waits for this callback to return.
+            // Queue the reply first, then ask ServerThread to stop the daemon (Stop waits for ServerThread).
             enum MHD_Result ret = SendText(connection, MHD_HTTP_OK, "Stopping", "text/plain");
             if (ret == MHD_YES)
             {
@@ -4045,8 +3848,7 @@ namespace
         }
 
         // ---- /__remote__/ API (GET side) ----
-        // R2 serves pkg_icon; download is out of scope. Unknown paths inside
-        // the prefix stay 404 instead of falling through to the web assets.
+        // Unknown paths inside the prefix stay 404 (download was removed).
         if (strncmp(url, "/__remote__/", 11) == 0)
         {
             if (!WebRequestAuthorized(connection))
@@ -4055,9 +3857,7 @@ namespace
         }
 
         // ---- static web UI ----
-        // The server's "/" root context is the web assets directory
-        // (WEB_ASSETS_DIR). "/" serves index.html and every other path maps to
-        // the file of the same name underneath.
+        // "/" serves index.html; other paths map to files under WEB_ASSETS_DIR.
         if (strcmp(url, "/") == 0)
             return ServeWebFile(connection, std::string(WEB_ASSETS_DIR) + "/index.html");
 
@@ -4072,10 +3872,7 @@ namespace
     // been accumulated.
     enum MHD_Result HandlePost(struct MHD_Connection *connection, const char *url, json_object *body)
     {
-        // Remote handlers do network I/O that can run for minutes (copy/move/
-        // remove/extract/install); holding the global request mutex across it
-        // would block every local POST (REMOTE_ENDPOINTS_PLAN §5.1), so they
-        // dispatch outside it and synchronize on their own state instead.
+        // Remote handlers do network I/O that can run for minutes, so they dispatch outside the request mutex.
         if (strncmp(url, "/__remote__/", 11) == 0)
         {
             enum MHD_Result ret = HandleRemotePost(connection, url, body);
@@ -4083,10 +3880,7 @@ namespace
             return ret;
         }
 
-        // M6 local endpoints that do network I/O (or start async jobs)
-        // dispatch outside the request mutex too: copy_from_remote's conflict
-        // probe reads the remote tree, and download_url spawns a detached
-        // worker.
+        // Local endpoints that do network I/O (or start async jobs) also dispatch outside the request mutex.
         if (strcmp(url, "/__local__/copy_from_remote") == 0)
         {
             enum MHD_Result ret = HandleLocalCopyFromRemote(connection, body);
@@ -4123,7 +3917,7 @@ namespace
             ret = HandleEdit(connection, body);
         else if (strcmp(url, "/__local__/chmod") == 0)
             ret = HandleChmod(connection, body);
-        // ---- M2: settings, sites, favorites (§4.1) ----
+        // ---- settings, sites, favorites ----
         else if (strcmp(url, "/__local__/settings") == 0)
             ret = HandleSaveSettings(connection, body);
         else if (strcmp(url, "/__local__/server") == 0)
@@ -4134,7 +3928,7 @@ namespace
             ret = HandleSaveFavorite(connection, body);
         else if (strcmp(url, "/__local__/favorites/remove") == 0)
             ret = HandleRemoveFavorite(connection, body);
-        // ---- M4: package & archive operations (§4.3) ----
+        // ---- package & archive operations ----
         else if (strcmp(url, "/__local__/install") == 0)
             ret = HandleInstall(connection, body);
         else if (strcmp(url, "/__local__/pkg_info") == 0)
@@ -4148,7 +3942,7 @@ namespace
             ret = HandleLogin(connection, body);
         else if (strcmp(url, "/__local__/logout") == 0)
             ret = HandleLogout(connection);
-        // ---- activities (Phase 4): real tracker endpoints ----
+        // ---- activities: tracker endpoints ----
         else if (strcmp(url, "/__local__/activities/cancel") == 0)
             ret = HandleActivitiesCancel(connection, body);
         else if (strcmp(url, "/__local__/activities/clear") == 0)
@@ -4183,17 +3977,12 @@ namespace
             return HandleGet(connection, url, method);
         }
 
-        // POST: libmicrohttpd calls us once when the headers arrive
-        // (*con_cls == NULL, no data), once per body chunk, and a final time
-        // when the request is complete (*con_cls set, no data left). JSON
-        // bodies accumulate and dispatch on the final call; the upload route
-        // streams its body straight to disk through the parser instead.
+        // POST: headers arrive (*con_cls == NULL), then body chunks, then a final call (no data left).
+        // JSON bodies accumulate and dispatch on the final call; uploads stream straight to disk.
         RequestState *state = static_cast<RequestState *>(*con_cls);
         if (state == nullptr)
         {
-            // Gate before accepting the body: uploads stream outside
-            // HandlePost, and an unauthorized client should not get us to
-            // read its payload at all.
+            // Gate before accepting the body: uploads stream outside HandlePost, so unauthorized clients must be rejected early.
             bool public_post = strcmp(url, "/__local__/login") == 0 ||
                                strcmp(url, "/__local__/logout") == 0;
             if (!public_post && !WebRequestAuthorized(connection))

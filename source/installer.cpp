@@ -26,13 +26,8 @@ static BaseClient *playstation_client;
 
 namespace INSTALLER
 {
-	// PS3 NPDRM PKG data is encrypted. Retail packages (pkg_type 0x8000) use
-	// AES-128-CTR with the fixed npdrm key and the header RIV (0x70) as the
-	// initial counter block; debug/homebrew packages XOR a SHA-1 keystream
-	// derived from the QA digest (0x60). The entry table sits at the start of
-	// the data section and is encrypted the same way. Key and constructions
-	// are public (psdevwiki "Keys": npdrm_pkg_ps3_aes_key) and match PyKG /
-	// pkg-viewer, verified against retail and debug samples.
+	// PS3 NPDRM PKG data is encrypted: retail uses AES-128-CTR (npdrm key, header RIV); debug uses a SHA-1 XOR keystream.
+	// The entry table is encrypted the same way; constructions are public (psdevwiki "Keys") and match PyKG/pkg-viewer.
 	static const uint8_t kPs3NpdrmKey[16] = {
 		0x2e, 0x7b, 0x71, 0xd7, 0xc9, 0xc9, 0xa1, 0x4e,
 		0xa3, 0x22, 0x1f, 0x18, 0x88, 0x28, 0xb8, 0xf8
@@ -325,7 +320,7 @@ namespace INSTALLER
 		return 1;
 	}
 
-	// ---------- local PKG inspection (web /pkg_info, plan §4.3) ----------
+	// ---------- local PKG inspection (web /pkg_info) ----------
 	// (kPs3NpdrmKey and the size caps live at the top of this namespace.)
 
 	// Adds a 64-bit value to a 128-bit big-endian counter with wraparound
@@ -358,9 +353,7 @@ namespace INSTALLER
 
 	// ---------- PKG range reading (shared by the local and remote paths) ----------
 
-	// Reads `size` bytes at an absolute file offset into `out`. The PKG
-	// inspection code below works the same over a local fd and a remote
-	// client, so every raw read goes through this hook.
+	// Reads `size` bytes at an absolute file offset into `out`; works over a local fd or a remote client.
 	typedef bool (*PkgRangeRead)(void *ctx, uint64_t offset, uint64_t size, uint8_t *out);
 
 	struct FdReadCtx
@@ -387,12 +380,7 @@ namespace INSTALLER
 		return c->client->GetRange(*c->path, out, size, offset) == 1;
 	}
 
-	// XORs one decrypted 16-byte block into `out`, bounded so only the bytes
-	// the caller's `size`-byte buffer holds are ever written. `out` index k
-	// maps to block-stream byte (k + pre); block `block_index` covers stream
-	// bytes [block_index*16, block_index*16+16). The block-aligned writes
-	// this replaces spilled up to 15 bytes past the buffer (heap corruption
-	// on the first entry-name read of any non-multiple-of-16 size).
+	// XORs one decrypted 16-byte block into `out`, bounded by the caller's `size` (no spill past the buffer).
 	static void CopyDecryptedBlock(uint8_t *out, const uint8_t *enc_blk,
 								   const uint8_t *ks, uint64_t block_index,
 								   uint32_t pre, uint64_t size)
@@ -405,11 +393,7 @@ namespace INSTALLER
 			out[k] = (uint8_t)(enc_blk[k + pre - block_lo] ^ ks[k + pre - block_lo]);
 	}
 
-	// Decrypts `size` bytes at `pos` (relative to the data section start)
-	// into `out`. Both keystreams are per-block seekable, so only the blocks
-	// overlapping the range are processed. Writes exactly `size` bytes; the
-	// block-aligned intermediate never spills past the caller's buffer.
-	// Returns false when the range is too large or a read/decrypt step fails.
+	// Decrypts `size` bytes at `pos` (relative to the data section) into `out`; returns false on size/read failure.
 	static bool DecryptPkgRange(PkgRangeRead read, void *ctx, uint64_t data_offset, bool retail,
 								const uint8_t *keymat, uint64_t pos,
 								uint64_t size, uint8_t *out)
@@ -481,9 +465,7 @@ namespace INSTALLER
 		return true;
 	}
 
-	// Writes a decrypted range to `target` only when it starts with
-	// `signature`, so a corrupt table cannot poison the temp file. A wrong
-	// signature is not an I/O error: the file is simply skipped.
+	// Writes a decrypted range to `target` only when it starts with `signature`; a wrong signature is skipped.
 	static bool ExtractPkgEntry(PkgRangeRead read, void *ctx, uint64_t data_offset, bool retail,
 								const uint8_t *keymat, uint64_t offset,
 								uint64_t size, const uint8_t *signature,
@@ -514,9 +496,7 @@ namespace INSTALLER
 		const uint8_t *keymat; // points into the header buffer
 	};
 
-	// Validates the 0x80-byte header (magic, platform, file count, data
-	// section) and fills the decode parameters. keymat points into `hdr`, so
-	// the caller must keep the header buffer alive.
+	// Validates the 0x80-byte header and fills the decode parameters; keymat points into `hdr`.
 	static bool ParsePkgHeader(const uint8_t *hdr, PkgLayout *layout)
 	{
 		if (Util::BE32(hdr) != PKG_MAGIC)
@@ -540,10 +520,7 @@ namespace INSTALLER
 		return true;
 	}
 
-	// Walks the decrypted entry table for PARAM.SFO / ICON0.PNG and writes
-	// them out (signature-checked). Shared by ExtractLocalPkg and
-	// ExtractRemotePkg; returns false when a table read or a found entry's
-	// extraction fails.
+	// Walks the decrypted entry table for PARAM.SFO / ICON0.PNG and writes them out (signature-checked).
 	static bool ExtractPkgSfoIcon(PkgRangeRead read, void *ctx, const PkgLayout &layout,
 								  const std::string &sfo_path, const std::string &icon_path)
 	{

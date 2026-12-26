@@ -55,9 +55,7 @@ protected:
     bool range_supported = false;
 
 
-    // Streams [offset, offset + size) of an already-resolved URL into cb as
-    // the bytes arrive. Subclasses with custom URL resolution (e.g. GitHub
-    // release assets) reuse this instead of GetRangeStream.
+    // Streams [offset, offset + size) of an already-resolved URL into cb as bytes arrive.
     int GetRangeStreamUrl(const std::string &url, void *ctx, uint64_t offset, uint64_t size, RangeStreamCallback cb);
 };
 

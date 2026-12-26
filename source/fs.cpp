@@ -29,9 +29,7 @@ namespace FS
 
     std::string CreateTempFile(const std::string &prefix)
     {
-        // Process-wide counter so concurrent staging files never collide; the
-        // counter restarts with the process, and a stale file from an earlier
-        // run is simply truncated by Create.
+        // Process-wide counter keeps concurrent staging filenames unique.
         static std::atomic<unsigned long> counter{0};
 
         const unsigned long seq = ++counter;
@@ -614,9 +612,7 @@ namespace FS
         int ret = rename(from.c_str(), to.c_str());
         if (ret != 0 && errno == EEXIST)
         {
-            // The PS3 filesystem will not rename over an existing file.
-            // Drop the destination and retry the rename; falling back to Copy
-            // here would copy the whole file and reset the progress bar.
+            // PS3 won't rename over an existing file: drop the destination and retry.
             Rm(to);
             errno = 0;
             ret = rename(from.c_str(), to.c_str());

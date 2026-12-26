@@ -20,10 +20,7 @@ interface ModalProps {
 export function Modal({ title, subtitle, onClose, children, footer, width = "max-w-lg", dismissible = true, panelClassName = "" }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
 
-  // Focus the panel once on mount. Deliberately not tied to onClose: callers
-  // pass a fresh arrow each render, and re-running this would steal focus from
-  // whatever field the user is typing in (e.g. while the app polls in the
-  // background).
+  // Focus the panel once on mount; not tied to onClose so re-renders don't steal focus from a field being typed in.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     // Prefer a text field so prompts open with the caret in the box; fall back

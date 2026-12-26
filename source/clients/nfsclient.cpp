@@ -334,9 +334,7 @@ int NfsClient::GetRangeStream(const std::string &ppath, void *ctx, uint64_t offs
 	if (size == 0)
 		return 1;
 
-	// One open handle for the whole range: seek to the offset and stream
-	// sequentially through the callback, instead of reopening the file for
-	// every block like the default GetRangeStream fallback would.
+	// One open handle for the whole range: seek to the offset and stream sequentially through the callback.
 	struct nfsfh *nfsfh = nullptr;
 	int ret = nfs_open(nfs, ppath.c_str(), 0400, &nfsfh);
 	if (ret != 0)

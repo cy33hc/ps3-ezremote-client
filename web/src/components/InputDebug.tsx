@@ -7,11 +7,7 @@ interface DebugLine {
   text: string;
 }
 
-/**
- * Temporary Phase-0 instrumentation for the PS4 browser. Open the web UI with
- * `?inputdebug=1` to see whether the controller produces keyboard, pointer, or
- * Gamepad API events. This panel does not receive pointer events itself.
- */
+/** Debug panel (`?inputdebug=1`): shows whether the controller produces keyboard, pointer, or Gamepad events. */
 export function InputDebug() {
   const [lines, setLines] = useState<DebugLine[]>([]);
   const [gamepad, setGamepad] = useState("none");

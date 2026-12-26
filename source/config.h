@@ -13,9 +13,7 @@
 #define APP_FOLDER "/dev_hdd0/game/RMTC00001/USRDIR"
 #define APP_FONTS_DIR APP_FOLDER "/fonts"
 #define APP_LANGS_DIR APP_FOLDER "/langs"
-// The web UI build (web/ -> npm run build) emits into pkgfiles/USRDIR/web,
-// which becomes this directory on the console; the HTTP server's "/" root
-// context maps onto it (see source/server/http_server.cpp).
+// The web UI build emits into pkgfiles/USRDIR/web, which becomes the HTTP server's web assets directory.
 #define WEB_ASSETS_DIR APP_FOLDER "/web"
 
 #define APP_ID "ezremote-client"
@@ -157,9 +155,7 @@ namespace CONFIG
     void SaveFavoriteUrl(int index, char *url);
     void SetClientType(RemoteSettings *settings);
 
-    // Web UI password, stored encrypted in [HttpServer] like site passwords.
-    // The HTTP server keeps a runtime copy and owns every change; GetWebPassword
-    // seeds it at startup and SetWebPassword persists updates (empty clears).
+    // Web UI password stored encrypted in [HttpServer]; the HTTP server owns the runtime copy.
     std::string GetWebPassword();
     void SetWebPassword(const std::string &plain);
 }

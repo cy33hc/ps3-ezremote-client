@@ -73,10 +73,8 @@ public:
     virtual int Move(const std::string &from, const std::string &to) = 0;
     virtual int Head(const std::string &path, void *buffer, uint64_t len) = 0;
     virtual int GetRange(const std::string &path, void *buffer, uint64_t size, uint64_t offset) = 0;
-    // Streams [offset, offset + size) of path, delivering received bytes to
-    // cb as they arrive. HTTP clients override this with a single streaming
-    // request; the default fetches the range in piece-sized blocks via
-    // GetRange and delivers those.
+    // Streams [offset, offset + size) of path to cb as bytes arrive; HTTP clients override this.
+    // The default fetches piece-sized blocks via GetRange.
     virtual int GetRangeStream(const std::string &path, void *ctx, uint64_t offset, uint64_t size, RangeStreamCallback cb)
     {
         const uint64_t block = 512 * 1024;

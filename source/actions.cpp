@@ -40,25 +40,17 @@ extern "C" {
 #include "remote_pool.h"
 
 #define PARALLEL_DOWNLOAD_CHUNK_SIZE (2 * 1024 * 1024)
-// Pieces in flight (queued, waiting to be written to disk) are capped at this
-// many chunks. Each worker additionally holds one staging buffer, so download
-// memory stays bounded no matter how large the file is.
+// Pieces in flight are capped at this many chunks; each worker also holds a staging buffer.
 #define PARALLEL_DOWNLOAD_QUEUE_CHUNKS (2 * MAX_PARALLEL_DOWNLOAD_THREADS)
 
-// Resume sidecar format. The version, partition count and file size must all
-// match the current configuration, otherwise the sidecar - and the part file -
-// is discarded and the download starts over. Its presence also marks the part
-// file as a parallel-download leftover: a parallel run always writes one, so a
-// part file without a sidecar is a contiguous prefix from a single-stream run
-// and can seed a parallel run with a different thread count.
+// Resume sidecar: version, partition count and size must match the layout or the sidecar and
+// part file are discarded; a part file without a sidecar is a single-stream prefix.
 #define PARALLEL_STATE_MAGIC 0x455A5044u // "EZPD"
 #define PARALLEL_STATE_VERSION 1u
 
 namespace Actions
 {
-    // Per-operation inputs for transfer threads, so a second operation
-    // started while the first runs cannot overwrite the shared selection
-    // the worker is still iterating.
+    // Per-operation inputs for transfer threads, so a second operation can't overwrite the selection.
     struct TransferJob
     {
         std::vector<DirEntry> files;
@@ -73,9 +65,7 @@ namespace Actions
         std::string target;
     };
 
-    // Worker-thread connection guard. Action helpers read
-    // RemotePool::CurrentClient(), so a disconnect cannot invalidate the
-    // client while a background operation is running.
+    // Worker-thread connection guard: CurrentClient() stays valid for the worker while it runs.
     struct ThreadClient
     {
         std::shared_ptr<RemoteClient> held;
@@ -170,16 +160,11 @@ namespace Actions
     static uint64_t parallel_queue_cap;
     static std::atomic<bool> parallel_abort{false};
 
-    // Staggered pre-allocation coordinator. The part file is only ever grown
-    // (zero-filled up to a partition's start offset), never shrunk, and the
-    // writer keeps allocated in step with its writes under the same lock, so
-    // a late extension can never cut off bytes another thread already wrote.
+    // Staggered pre-allocation coordinator: the part file only grows, serialized with the writer's writes.
     static pthread_mutex_t parallel_alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t parallel_allocated;
 
-    // How the coordinator extends the part file, decided on the first
-    // extension: 0 = not probed yet, 1 = ftruncate() on the open descriptor,
-    // 3 = zero-fill fallback only.
+    // How the part file grows: 0 = unprobed, 1 = ftruncate, 3 = zero-fill fallback.
     static int parallel_extend_mode = 0;
 
     static char parallel_error[256];
@@ -188,16 +173,10 @@ namespace Actions
     // empty and no worker is left to feed it, even if the file is incomplete.
     static std::atomic<int> parallel_workers_remaining{0};
 
-    // Parallel worker/writer threads that have not finished yet. The download
-    // thread polls this instead of pthread_join: PTE's pthread_join calls
-    // sysThreadGetPriority and sysThreadYield in a tight loop for the whole
-    // wait, which burns CPU for the entire download when the workers run.
+    // Live worker/writer count; download thread polls it instead of pthread_join (PTE join busy-waits).
     static std::atomic<int> parallel_threads_running{0};
 
-    // Piece buffers are reused instead of malloc/free'd per piece. Newlib's
-    // free can trim the heap, so a buffer churned per piece makes every piece
-    // call the kernel memory mapper (sbrk) while the allocator lock is held,
-    // which stalls the UI thread's per-frame allocations.
+    // Reused piece buffers: newlib's free can trim the heap and stall concurrent allocations.
     static char *parallel_buffer_pool[PARALLEL_DOWNLOAD_QUEUE_CHUNKS + MAX_PARALLEL_DOWNLOAD_THREADS];
     static int parallel_buffer_pool_count = 0;
 
@@ -525,9 +504,7 @@ namespace Actions
         Activities::MessageCurrent(message);
     }
 
-    // Retry backoff in 100 ms slices, so a cancel request ends the wait
-    // immediately instead of after the full sleep. Returns false when the
-    // activity should stop, true when the whole interval elapsed.
+    // Retry backoff in 100 ms slices so a cancel ends the wait; false when stopped, true when elapsed.
     static bool SleepUnlessStopped(uint64_t microseconds)
     {
         while (microseconds > 0)
@@ -555,19 +532,13 @@ namespace Actions
         Activities::MessageCurrent(message);
     }
 
-    // True when the job should stop: process shutdown or the user cancelled
-    // the job's activity. Worker threads do not own the activity, so the id
-    // is captured by the job instead of using the thread-local Stopped().
+    // True when the job should stop: shutdown or the job's activity cancelled (workers capture the id).
     static bool ParallelStopped(const ParallelJob *job)
     {
         return Activities::ShutdownRequested() || Activities::IsCancelled(job->activity_id);
     }
 
-    // Downloads into "<dest>.part" and resumes from its current size when a
-    // previous attempt was interrupted. The partial file is kept on failure.
-    // The client is a parameter so the web server can pass its own pooled
-    // connection; the native UI passes RemotePool::CurrentClient(). retries
-    // is the source server's per-site transfer_retries setting.
+    // Resumable download through "<dest>.part" (kept on failure); client and retries are passed in.
     int DownloadFileResumable(RemoteClient *client, const char *src, const char *dest, uint64_t total_size, int retries)
     {
         std::string dest_path = dest;
@@ -575,10 +546,7 @@ namespace Actions
         std::string state_path = part + ".state";
         int attempts = retries + 1;
 
-        // A part file left behind by a parallel download holds scattered
-        // pieces rather than a contiguous prefix, so its size is not a valid
-        // resume offset here. Drop it together with its sidecar and start
-        // over.
+        // A parallel leftover has scattered pieces, not a prefix: drop it (and its sidecar) and restart.
         if (FS::FileExists(state_path))
         {
             FS::Rm(state_path);
@@ -657,10 +625,7 @@ namespace Actions
         parallel_abort = true;
     }
 
-    // Feeds the job's activity with the aggregate landed count, so the UI
-    // shows one progress bar for the whole file instead of per-worker counts.
-    // When the caller supplied a progress hook (web copy jobs) it replaces
-    // the activity update, so the two cannot fight over the same counters.
+    // Feeds the activity with the aggregate landed count; a progress hook replaces it for web jobs.
     static void ParallelProgressAdd(const ParallelJob *job)
     {
         if (job->progress_fn != nullptr)
@@ -718,11 +683,7 @@ namespace Actions
             Activities::MessageCurrent(message);
     }
 
-    // FTP data connections fire the client's transfer callback every
-    // callback-bytes block, which would overwrite the aggregated parallel
-    // progress with this worker's per-chunk counter. Silence the callback
-    // while the worker holds its pooled client and restore it before the
-    // client is released back to the pool.
+    // Silence the client's per-chunk FTP progress callback while this worker holds the client.
     struct FtpXferCallbackGuard
     {
         FtpClient *client;
@@ -746,16 +707,8 @@ namespace Actions
         }
     };
 
-    // Coordinator: extends the part file so that target is inside it. It only
-    // ever grows the file (never shrinks it) and is serialized with the
-    // writer's piece writes under the same lock, so parallel_allocated always
-    // equals the true file size and a late extension can never cut off bytes
-    // another thread already wrote.
-    //
-    // Preferred extension is ftruncate() on the part file's descriptor. If it
-    // is rejected the file is grown by writing zeros at the end, the same
-    // mechanism the resumable single-stream download relies on. The mode that
-    // worked is remembered, so later extensions skip the failed attempt.
+    // Grows the part file to cover target, serialized with the writer so the recorded size stays true.
+    // Prefers ftruncate() on the fd, falls back to zero-fill and remembers which worked.
     static bool ParallelEnsureAllocated(ParallelJob *job, uint64_t target)
     {
         pthread_mutex_lock(&parallel_alloc_mutex);
@@ -786,9 +739,7 @@ namespace Actions
                 parallel_extend_mode = 3; // ftruncate rejected: zero-fill
         }
 
-        // Zero-fill fallback: seek to the current end and write zeros in
-        // blocks. The explicit zeros also leave no garbage behind in regions
-        // whose pieces have not landed yet.
+        // Zero-fill fallback: seek to the end and write zeros (no garbage in unfilled regions).
         uint8_t zeros[256 * 1024];
         memset(zeros, 0, sizeof(zeros));
 
@@ -822,13 +773,8 @@ namespace Actions
         return true;
     }
 
-    // Publishes one piece to the FIFO write queue, blocking while the queue
-    // is at capacity so download memory stays bounded. Pieces do not have to
-    // be published in order: the writer lands each piece at its absolute
-    // offset. On success this TAKES OWNERSHIP of `data` (the queue frees it
-    // once the writer lands the piece); on failure the caller keeps it.
-    // Returns false when the piece was not queued (job stopping, or OOM);
-    // the caller then stops the transfer.
+    // Queues one piece for the writer (blocks while the queue is full; pieces may land out of order).
+    // Takes ownership of `data` on success; false when the job is stopping or out of memory.
     static bool ParallelPublish(ParallelJob *job, uint64_t part, uint64_t offset,
                                 char *data, uint64_t size)
     {
@@ -841,9 +787,7 @@ namespace Actions
         }
 
         pthread_mutex_lock(&parallel_queue_mutex);
-        // Poll with a short sleep instead of a condition variable: pte's
-        // condvar uses a single wakeup token (baton) scheme that loses
-        // wakeups when several threads wait on the cond.
+        // Poll with a short sleep: pte's condvar has a single baton and loses wakeups with several waiters.
         while (parallel_queue_count >= parallel_queue_cap && !parallel_abort && !ParallelStopped(job))
         {
             pthread_mutex_unlock(&parallel_queue_mutex);
@@ -874,10 +818,7 @@ namespace Actions
         return true;
     }
 
-    // Range callback: stages received bytes and publishes each finished
-    // PARALLEL_DOWNLOAD_CHUNK_SIZE piece. Blocking here while the queue is
-    // full is the backpressure - the client waits for the write callback,
-    // which throttles the connection instead of buffering in memory.
+    // Range callback: stages bytes and publishes each finished chunk; blocking on a full queue throttles.
     static int ParallelStreamData(void *ctxp, const void *data, uint64_t len)
     {
         ParallelStreamCtx *ctx = (ParallelStreamCtx *)ctxp;
@@ -890,12 +831,7 @@ namespace Actions
             return 0;
         }
 
-        // Staging is allocated lazily and re-allocated after every published
-        // piece, because ParallelPublish takes ownership of it. Buffers come
-        // from the reuse pool first: newlib's free can trim the heap, so a
-        // buffer churned per piece makes every piece call the kernel memory
-        // mapper (sbrk) while the allocator lock is held, which stalls the
-        // UI thread's per-frame allocations.
+        // Staging is allocated lazily and handed off on publish; buffers come from the reuse pool first.
         if (ctx->staging == nullptr)
         {
             ctx->staging = ParallelTakeBuffer();
@@ -947,9 +883,7 @@ namespace Actions
         return (int)len;
     }
 
-    // Worker body: streams one partition through its range request and
-    // publishes the pieces. Runs under ParallelPartThread, which accounts for
-    // the worker slot on the way out.
+    // Worker: streams one partition via a range request and publishes the pieces.
     static void ParallelPartRun(ParallelPartArg *arg)
     {
         ParallelJob *job = arg->job;
@@ -959,11 +893,7 @@ namespace Actions
         if (arg->resume_at >= arg->end)
             return;
 
-        // Staggered pre-allocation: extend the part file up to this
-        // partition's start offset before any connection is opened, so the
-        // range request never idles while the disk zero-fills. The
-        // coordinator only grows the file, so extensions running out of
-        // order are harmless.
+        // Extend the part file to this partition's start before connecting so the request doesn't idle.
         if (!ParallelEnsureAllocated(job, arg->start))
         {
             ParallelJobError(job, "part %d: cannot pre-allocate to %llu: %s",
@@ -987,9 +917,7 @@ namespace Actions
         // pooled client is released back to the pool.
         FtpXferCallbackGuard xfercb_guard(client);
 
-        // Staging is owned by the stream context and allocated lazily inside
-        // ParallelStreamData, because ParallelPublish takes ownership of each
-        // full piece. Nothing to pre-allocate or free here.
+        // Staging is owned by the stream context (allocated lazily, handed off on publish).
 
         const int attempts = job->retries + 1;
         uint64_t next_offset = arg->resume_at;
@@ -1064,19 +992,14 @@ namespace Actions
     {
         ParallelPartRun((ParallelPartArg *)argp);
 
-        // Account for this worker before the writer's next poll: once the
-        // queue is empty and no worker is left, the job cannot finish any
-        // further.
+        // Account for this worker before the writer's next poll (empty queue and no workers = done).
         parallel_workers_remaining.fetch_sub(1);
 
         ParallelThreadDone();
         return nullptr;
     }
 
-    // Consumer: lands pieces as they arrive, in any order. Each piece is
-    // written at its absolute offset under the allocation coordinator lock,
-    // which keeps the allocated size in step with the writes so a staggered
-    // pre-allocation can never shrink the file underneath landed data.
+    // Writer: lands pieces in any order at their absolute offsets under the allocation lock.
     static void *ParallelWriterThreadBody(void *argp)
     {
         ParallelJob *job = (ParallelJob *)argp;
@@ -1092,9 +1015,7 @@ namespace Actions
             ParallelPendingChunk *node = nullptr;
             {
                 pthread_mutex_lock(&parallel_queue_mutex);
-                // Poll with a short sleep instead of a condition variable:
-                // pte's condvar uses a single wakeup token (baton) scheme
-                // that loses wakeups when several threads wait on the cond.
+                // Poll with a short sleep: pte's condvar has a single baton and loses wakeups with several waiters.
                 while (!parallel_abort && !ParallelStopped(job) &&
                        job->total_landed < job->total_size &&
                        parallel_queue_head == nullptr &&
@@ -1129,9 +1050,7 @@ namespace Actions
             uint64_t offset = node->offset;
             uint64_t size = node->size;
 
-            // Land the piece at its absolute offset. FS::Seek/FS::Write are
-            // raw descriptor operations, which bypass newlib's stdio buffer
-            // layer - much slower on this filesystem.
+            // Raw descriptor Seek/Write bypass stdio buffering (much faster on this filesystem).
             bool wrote = false;
             {
                 pthread_mutex_lock(&parallel_alloc_mutex);
@@ -1228,9 +1147,7 @@ namespace Actions
 
         FS::MkDirs(dest_path, true);
 
-        // Read the resume sidecar. It is only trusted when it matches the
-        // current layout (magic, version, partition count, file size) and
-        // the part file still holds every landed byte.
+        // Read the sidecar; trust it only when the layout matches and the part file holds every landed byte.
         ParallelState st;
         memset(&st, 0, sizeof(st));
         bool resume = false;
@@ -1300,21 +1217,13 @@ namespace Actions
 
         if (!resume)
         {
-            // Without a usable sidecar, a leftover part file is a contiguous
-            // prefix from a single-stream resumable run (a parallel run always
-            // leaves a sidecar behind). Derive this run's partition progress
-            // from it: partitions the prefix already covers need no download
-            // and the rest resume from the prefix end.
+            // Without a sidecar a leftover part is a contiguous single-stream prefix; derive partition progress from it.
             int64_t on_disk = FS::GetSize(part);
             uint64_t prefix = on_disk > 0 ? (uint64_t)on_disk : 0;
 
             if (sidecar_present)
             {
-                // Leftover of a parallel run whose layout this run cannot
-                // reuse (different thread count, changed remote size, or a
-                // torn sidecar). Its pieces landed out of order, so the part
-                // file is not a contiguous prefix: discard both and start
-                // over.
+                // Parallel leftover whose layout can't be reused (different thread count, size, torn sidecar): discard it.
                 FS::Rm(state);
                 FS::Rm(part);
                 prefix = 0;
@@ -1367,9 +1276,7 @@ namespace Actions
                 return DownloadFileResumable(client, src, dest, total_size, retries);
             }
 
-            // The sidecar is mandatory: every parallel run must leave one
-            // behind, otherwise a later run cannot tell scattered pieces from
-            // a contiguous prefix.
+            // The sidecar is mandatory so a later run can tell scattered pieces from a contiguous prefix.
             int f = FS::Create(state);
             if (f < 0)
             {
@@ -1436,17 +1343,12 @@ namespace Actions
 
         ParallelProgressAdd(&job);
 
-        // Threads are detached; completion is tracked with
-        // parallel_threads_running so their resources are released when they
-        // exit instead of requiring a join.
+        // Threads are detached; completion is tracked with parallel_threads_running instead of joining.
         pthread_attr_t thread_attr;
         pthread_attr_init(&thread_attr);
         pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
 
-        // One writer lands pieces as they arrive, in any order; one worker
-        // per partition streams its range and publishes the pieces. A worker
-        // that fails to start only costs its own partition: the job ends
-        // incomplete and the next run resumes it.
+        // One writer lands pieces; one worker per partition streams its range. A failed worker only costs its partition.
         pthread_t writer_thread;
         bool writer_ok = false;
         parallel_threads_running.fetch_add(1);
@@ -1457,10 +1359,7 @@ namespace Actions
 
         if (!writer_ok)
         {
-            // Without the writer nothing can be landed. Fall back to the
-            // single-stream resumable download. The part file must go too:
-            // pieces land out of order, so it is not a valid prefix for the
-            // single-stream resume path.
+            // Without the writer nothing can land: fall back to the single-stream resumable path (part must go).
             close(part_fd);
             if (state_file >= 0)
                 FS::Close(state_file);
@@ -1495,11 +1394,7 @@ namespace Actions
         }
         pthread_attr_destroy(&thread_attr);
 
-        // Workers stop once their partition is streamed or the job aborts;
-        // the writer stops once every piece has landed, the job aborts, or no
-        // worker is left to feed it. pte's pthread_join busy-polls with
-        // sysThreadYield(), so poll the completion counter with a short
-        // sleep instead.
+        // Workers stop when their partition ends or the job aborts; poll the count (PTE's pthread_join busy-waits).
         while (parallel_threads_running.load() > 0)
             sysUsleep(1000);
 
@@ -1530,12 +1425,8 @@ namespace Actions
         return 0;
     }
 
-    // Parallel partitioned download, shared with the web server. The pipeline
-    // is a single global instance: a second concurrent parallel download queues
-    // here instead of racing on the shared state; cancelled or shut down while
-    // queued it stops quietly. The client is only used by the single-stream
-    // fallbacks; progress_fn is an optional caller-side hook (web copy jobs)
-    // that replaces the activity progress updates.
+    // Parallel partitioned download, shared with the web server; a second job queues on parallel_job_mutex.
+    // progress_fn is an optional caller-side hook that replaces activity progress for web jobs.
     int DownloadFileParallel(const RemoteSettings *settings, RemoteClient *client, const char *src, const char *dest,
                              uint64_t total_size, ParallelProgressFn progress_fn, void *progress_arg)
     {
@@ -1553,9 +1444,7 @@ namespace Actions
         return ret;
     }
 
-    // Uploads through "<dest>.part" and resumes from the remote temporary
-    // file's current size when the client supports offset writes. The partial
-    // remote file is kept on failure.
+    // Uploads through "<dest>.part" and resumes from its remote size when the client supports offset writes.
     static int UploadFileResumable(const char *src, const char *dest, uint64_t total_size)
     {
         RemoteClient *client = RemotePool::CurrentClient();
@@ -1626,10 +1515,7 @@ namespace Actions
         return 0;
     }
 
-    // Only one overwrite question is shown at a time; the answer belongs to the
-    // operation that asked it. The per-thread overwrite policy snapshot now
-    // lives in the activity tracker (Activities::OverwriteType), taken by
-    // Activities::Guard when the worker thread registers its activity.
+    // Only one overwrite prompt at a time; the answer belongs to the operation that asked.
     static pthread_mutex_t confirm_mutex = PTHREAD_MUTEX_INITIALIZER;
 
     // Asks the user whether dest may be overwritten and returns true when it may.
@@ -3077,9 +2963,7 @@ namespace Actions
     }
 
     // ---------- client-parameterized remote tree helpers (web server) ----------
-    // The native equivalents above read RemotePool::CurrentClient() and the
-    // activity/status globals, which HTTP worker threads must not touch; the
-    // helpers here take the client explicitly and only use it.
+    // For HTTP worker threads: take the client explicitly instead of CurrentClient().
 
     // Depth cap for remote tree walks (a symlink loop would otherwise recurse
     // until the stack dies), same as the local CopyTree/MoveTree.
@@ -3123,10 +3007,7 @@ namespace Actions
             }
         }
 
-        // recursive=true on purpose: the clients' Rmdir(path, false) walk
-        // DELEs the ".." entry — whose path points at the folder itself —
-        // and fails on it. The walk above has already emptied the folder, so
-        // the recursive branch just skips ".." and removes it.
+        // recursive=true: clients' Rmdir(path, false) DELETEs ".." and fails; the walk above emptied the folder.
         return client->Rmdir(path, true) != 0;
     }
 

@@ -254,12 +254,8 @@ int main()
 	dbglogger_log("If you see this you've set up dbglogger correctly.");
 #endif
 
-	// Run the UI thread at normal priority (PS3: 0 = highest, 3071 = lowest).
-	// PTE creates its pthreads at the lowest priority, so raising the main
-	// thread here keeps the download workers from starving the UI. Done at
-	// runtime (and only when the loader's default is lower) so the process
-	// keeps its default stack/heap parameters instead of overriding them
-	// with a SYS_PROCESS_PARAM record.
+	// Raise the UI thread to normal priority so download workers don't starve it (PS3: 0 highest, 3071 lowest).
+	// Only when the loader's default is lower; keeps the default stack/heap parameters.
 	{
 		sys_ppu_thread_t main_thread_id;
 		s32 main_priority = 0;

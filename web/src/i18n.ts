@@ -1,6 +1,4 @@
-// Translations are generated from data/assets/langs/*.ini into langs.json, so
-// the web UI never needs a backend call. Entries are looked up by their English
-// text, which lets existing literals be wrapped with t("…") as they are touched.
+// Translations are generated into langs.json from data/assets/langs/*.ini and looked up by their English text.
 
 import tables from "./langs.json";
 
@@ -19,10 +17,7 @@ function normalise(text: string): string {
 const SKIP_TAGS = new Set(["INPUT", "TEXTAREA", "CODE", "PRE", "SCRIPT", "STYLE"]);
 const ATTRIBUTES = ["title", "placeholder", "aria-label"];
 
-// What each node/attribute looked like before we translated it. Without this,
-// switching back to a language whose text equals the source would leave the
-// old translation in place: React sees identical virtual text and never
-// rewrites the node we changed.
+// Text captured before translation, so switching back to a language whose text matches the source restores it.
 const textSources = new WeakMap<Node, string>();
 const textWritten = new WeakMap<Node, string>();
 const attributeSources = new WeakMap<Element, Record<string, string>>();
@@ -68,18 +63,14 @@ export function loadLanguage(language: string): void {
     const from = english[key];
     if (!value || !from || value === from) continue;
 
-    // Two keys can share an English value (e.g. STR_INSTALL_FAILED and
-    // STR_STATE_FAILED). The console's INI order comes first, so it wins;
-    // this keeps the lookup deterministic instead of last-writer-wins.
+    // Two keys can share an English value; the console's INI order wins so the lookup is deterministic.
     const id = normalise(from);
     if (!(id in next)) next[id] = value;
   }
   dictionary = next;
   rememberLanguage(currentLanguage);
 
-  // Re-walk the page so text that is not re-rendered from JSX (plain markup
-  // translated in place) follows the new language, and reverts to the source
-  // when switching back to one that matches it.
+  // Re-walk the page after language changes so in-place (non-React) text follows the new language and reverts.
   if (typeof document !== "undefined" && document.body) translateDom();
 
 }
@@ -167,11 +158,7 @@ function translateNode(node: Node): void {
   for (const child of Array.from(element.childNodes)) translateNode(child);
 }
 
-/**
- * Translates the rendered DOM in place. React keeps its own English strings in
- * the virtual tree, so this runs after every commit and on language change,
- * which gives full coverage without touching every call site.
- */
+/** Translates the rendered DOM in place; runs after every commit and on language change. */
 export function translateDom(root: Node = document.body): void {
   translateNode(root);
 }
@@ -192,10 +179,7 @@ export function observeTranslations(): () => void {
   return () => observer.disconnect();
 }
 
-/**
- * Translates a template and fills {name} placeholders. The template is looked up
- * first, so translations may reorder or drop placeholders.
- */
+/** Translates a template and fills {name} placeholders. */
 export function tp(template: string, values: Record<string, string | number>): string {
   const text = t(template);
   return text.replace(/\{(\w+)\}/g, (_match, key: string) => {
@@ -204,8 +188,6 @@ export function tp(template: string, values: Record<string, string | number>): s
   });
 }
 
-// Prime from the last known language before the first paint: the sign-in
-// screen otherwise waits for a request to come back. Kept at the end of the
-// module so every declaration it can reach is already initialised.
+// Prime from the last known language before the first paint so the sign-in screen doesn't wait for a request.
 const cached = cachedLanguage();
 if (cached && languages[cached]) loadLanguage(cached);

@@ -1337,10 +1337,7 @@ namespace Windows
                 ImVec2(confirm_viewport->Pos.x + confirm_viewport->Size.x * 0.5f,
                        confirm_viewport->Pos.y + confirm_viewport->Size.y * 0.5f),
                 ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-            // The yes/no prompt only needs room for two small buttons.
-            // The app's logical viewport is 848x512 (scaled to the video
-            // resolution by tiny3d_UserViewport), so the overwrite row
-            // 120 + 120 + 170 + 120 plus three gaps must stay well inside it.
+            // Yes/no prompt needs room for two buttons; the overwrite row must fit the 848x512 viewport.
             bool overwrite_prompt = confirm_kind != CONFIRM_KIND_YESNO;
             float dialog_width = overwrite_prompt ? 640.0f : 480.0f;
             ImGui::SetNextWindowSizeConstraints(ImVec2(dialog_width, 100), ImVec2(dialog_width, 200), NULL, NULL);

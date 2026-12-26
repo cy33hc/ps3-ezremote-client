@@ -8,15 +8,8 @@
 #include <map>
 #include <string>
 
-// PARAM.SFO layout (ported from the PS4 client; all multi-byte fields are
-// little-endian on disk, so the PS3 code loads them byte-wise instead of
-// casting through these structs — they document the layout only):
-//
-//   header:          magic(4) version(4) keyofs(4) valofs(4) count(4)
-//   entries[count]:  nameofs(2) alignment(1) type(1) valsize(4) totalsize(4) dataofs(4)
-//   key table at keyofs, value table at valofs.
-//
-// type 0x02 = UTF-8 string, 0x04 = uint32.
+// PARAM.SFO layout (all multi-byte fields little-endian; loaded byte-wise, these structs document only).
+// header: magic, version, keyofs, valofs, count; entries: nameofs, alignment, type, valsize, totalsize, dataofs.
 struct SfoHeader
 {
     uint32_t magic;

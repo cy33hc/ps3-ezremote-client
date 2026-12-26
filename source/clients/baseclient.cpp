@@ -78,9 +78,7 @@ int BaseClient::Connect(const std::string &url, const std::string &username, con
     client->InitSession(true, CHTTPClient::SettingsFlag::NO_FLAGS);
     client->SetCertificateFile(CACERT_FILE);
     client->SetSocketOptFnCallback(SocketOptCallback);
-    // Abort transfers that receive (almost) no data for 45 s, e.g. when the
-    // server disappears without closing the connection, so a stalled pooled
-    // connection cannot hang a parallel download worker indefinitely.
+    // Abort transfers that receive (almost) no data for 45 s so a stalled connection can't hang a worker.
     client->SetStallTimeout(45);
     client->SetBufferSize(128*1024);
     client->SetCipherList("TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256:"
@@ -186,9 +184,7 @@ int BaseClient::Get(const std::string &outputfile, const std::string &path, uint
 
     if (offset > 0 && status != 206)
     {
-        // A 200 means the server ignored the Range request and appended the
-        // whole file. Restore the original partial file instead of deleting
-        // it so the caller can retry from the last valid offset.
+        // A 200 means the server ignored the Range request; restore the partial file so the caller can retry.
         if (status == 200)
         {
             if (FS::GetSize(outputfile) >= (int64_t)offset)
@@ -211,10 +207,7 @@ int BaseClient::Get(const std::string &outputfile, const std::string &path, uint
 
 namespace
 {
-    // Receives a range response body straight into the caller's buffer. The
-    // callback overload of CHTTPClient::Get streams the body here directly,
-    // whereas the plain overload first grows a full copy in
-    // HttpResponse::strBody and then has to be copied again.
+    // Receives a range response body straight into the caller's buffer (no full copy in HttpResponse).
     struct RangeBufferSink
     {
         void *buffer;
@@ -233,9 +226,7 @@ namespace
         return len;
     }
 
-    // Streams a range response body straight into the caller's callback: each
-    // received block is forwarded as it arrives instead of being accumulated,
-    // so a large range never buffers the whole body in memory.
+    // Streams a range response body straight into the caller's callback as bytes arrive.
     struct RangeStreamSink
     {
         void *ctx;
@@ -271,9 +262,7 @@ int BaseClient::GetRange(const std::string &path, void *buffer, uint64_t size, u
     sink.capacity = size;
     sink.written = 0;
 
-    // Keep any progress callback previously installed by Get() on this
-    // (possibly pooled) client from reporting range chunks as transfer
-    // progress: a null owner tells the callback to ignore them.
+    // Keep any progress callback from Get() from reporting range chunks: a null owner ignores them.
     client->SetProgressFnCallback(nullptr, DownloadProgressCallback);
 
     std::string encoded_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(path));
@@ -319,9 +308,7 @@ int BaseClient::GetRangeStreamUrl(const std::string &url, void *ctx, uint64_t of
     sink.capacity = size;
     sink.received = 0;
 
-    // Keep any progress callback previously installed by Get() on this
-    // (possibly pooled) client from reporting range chunks as transfer
-    // progress: a null owner tells the callback to ignore them.
+    // Keep any progress callback from Get() from reporting range chunks: a null owner ignores them.
     client->SetProgressFnCallback(nullptr, DownloadProgressCallback);
 
     if (!client->Get(url, headers, res, (void *)RangeStreamWriteCallback, &sink))

@@ -11,10 +11,7 @@ extern char compressed_file_path[1024];
 
 namespace HttpServer
 {
-    // Starts the libmicrohttpd server. With blocking == false this returns
-    // once the listener is up (false if it could not be started). With
-    // blocking == true it serves on the calling thread and only returns once
-    // the server has been stopped.
+    // Starts the libmicrohttpd server; with blocking == false returns once the listener is up.
     void *ServerThread(void *argp);
     bool Start(bool blocking = false);
     void Stop();

@@ -49,9 +49,7 @@ unsigned char cipher_iv[16] = {'Y', 'p', '3', 's', '6', 'v', '9', 'y', '$', 'B',
 
 RemoteClient *remoteclient;
 
-// Serializes ini writes: HTTP request threads save sites/settings/favorites
-// while the native UI thread saves on connect/exit, and the ini layer has no
-// locking of its own.
+// Serializes ini writes: HTTP threads and the native UI both save configs and the ini layer isn't re-entrant.
 static pthread_mutex_t g_config_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 namespace CONFIG
@@ -120,9 +118,7 @@ namespace CONFIG
         return 1;
     }
 
-    // Web UI password persistence. The value is stored encrypted, as site
-    // passwords are; GetWebPassword decrypts for the HTTP server's runtime
-    // copy, SetWebPassword encrypts and writes (an empty string clears it).
+    // Web UI password persistence: stored encrypted like site passwords; GetWebPassword decrypts, SetWebPassword encrypts.
     std::string GetWebPassword()
     {
         pthread_mutex_lock(&g_config_mutex);
@@ -404,9 +400,7 @@ namespace CONFIG
         WriteBool(CONFIG_GLOBAL, CONFIG_SHOW_ACTIVITY_DIALOG, show_activity_dialog);
         WriteString(CONFIG_GLOBAL, CONFIG_LANGUAGE, language);
         WriteString(CONFIG_HTTP_SERVER, CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH, compressed_file_path);
-        // Resume size, retries and parallel download threads are per server,
-        // so persist them for the current site as well (the settings popup
-        // edits them).
+        // Persist per-server resume/retries/parallel threads for the current site (settings popup edits them).
         WriteInt(last_site, CONFIG_RESUME_FILE_SIZE, remote_settings->resume_file_size);
         WriteInt(last_site, CONFIG_TRANSFER_RETRIES, remote_settings->transfer_retries);
         WriteInt(last_site, CONFIG_PARALLEL_DOWNLOAD_THREADS, remote_settings->parallel_download_threads);
@@ -438,9 +432,7 @@ namespace CONFIG
         pthread_mutex_unlock(&g_config_mutex);
     }
 
-    // Persists one site's profile (the web servers dialog edits any site, not
-    // just the active one). The ini stores passwords encrypted, as LoadConfig
-    // normalizes them on load; an empty password stores as empty.
+    // Persists one site's profile (the web servers dialog edits any site); passwords stored encrypted.
     void SaveSiteConfig(const std::string &site)
     {
         pthread_mutex_lock(&g_config_mutex);

@@ -377,9 +377,7 @@ export default function App() {
     );
   };
 
-  // Select-all and clear-all also drive the pane's multi-select mode, so a
-  // controller/touch user does not have to find the separate toggle to keep
-  // toggling items after selecting everything.
+  // Select-all/clear-all also enable multi-select mode, so controller/touch users keep toggling.
   const toggleAllLocal = () => {
     const allSelected = localVisible.length > 0 && localVisible.every((entry) => selection.has(entry.name));
     toggleAll(setSelection, localVisible)();
@@ -760,9 +758,7 @@ export default function App() {
     for (const file of Array.from(files)) {
       setBusy(`Uploading ${file.name}…`);
       try {
-        // Resume from the partial file the console may already hold. The
-        // server cuts it back to the chunk boundary before appending, so a
-        // half-written chunk is replaced instead of duplicated.
+        // Resume from the partial file the console may already hold (the server cuts it back to the chunk boundary).
         let offsetBytes = await api.uploadResumeSize(path, file.name);
         if (offsetBytes >= file.size) offsetBytes = 0; // a complete file is overwritten from scratch
 
@@ -790,9 +786,7 @@ export default function App() {
             if (!response.ok) throw new Error(`Upload failed (HTTP ${response.status})`);
             body = (await response.json().catch(() => null)) as ChunkReply | null;
           } catch (error) {
-            // The chunk may be half-written on the console. Ask where it
-            // actually stands and retry from there; the console truncates the
-            // file back to the chunk boundary, so nothing is duplicated.
+            // The chunk may be half-written; ask where it stands and retry from there (the server truncates to the chunk boundary).
             attempts += 1;
             if (attempts > maxRetries) throw error instanceof Error ? error : new Error("Upload failed");
             await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -1105,9 +1099,7 @@ export default function App() {
     setActivePane(pane);
     if (entry) {
       const current = pane === "local" ? selection : remoteSelection;
-      // The row's kebab (and keyboard context-menu key) should not throw away
-      // an existing multi-selection. Right-clicking an unselected row keeps
-      // the usual desktop behavior of selecting that row.
+      // The row's context menu should keep an existing multi-selection; right-clicking an unselected row selects it.
       const keepMulti = Boolean(point.preserveSelection && current.size > 1);
       if (!current.has(entry.name) && !keepMulti) {
         if (pane === "local") setSelection(new Set([entry.name]));
@@ -2215,9 +2207,7 @@ function ContextMenu({
     };
   }, [onClose]);
 
-  // A long-press opens the menu while the finger is still down, so the release
-  // produces one last click at that spot. Swallow it before it can pick the
-  // item that just appeared under the finger.
+  // A long-press opens the menu while the finger is still down; swallow the trailing click that follows.
   useEffect(() => {
     if (!touch) return;
     let armed = true;
@@ -2252,9 +2242,7 @@ function ContextMenu({
   const separatorCount = items.length - itemCount;
   const availableHeight = window.innerHeight - 16;
   const preferredHeight = 40 + itemCount * (large ? 44 : 34) + separatorCount * 9;
-  // Long Actions menus should use the available viewport height in every
-  // browser. On the PS4 browser fall back to compact rows when even that is
-  // not enough for every item.
+  // Long Actions menus use the available viewport height; the PS4 browser falls back to compact rows.
   const compact = controllerMode && preferredHeight > availableHeight;
   const height = 40 + itemCount * (compact ? 34 : large ? 44 : 34) + separatorCount * 9;
   const width = Math.min(large ? 256 : 224, window.innerWidth - 16);

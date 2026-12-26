@@ -447,11 +447,7 @@ export async function transferStatus(id: string): Promise<TransferState> {
   return request<TransferState>(`/__local__/transfer?id=${encodeURIComponent(id)}`);
 }
 
-/**
- * Bytes the console already holds for a partial upload of this file, so an
- * interrupted upload can resume instead of starting over. Best effort: 0 when
- * the console cannot be reached or holds nothing yet.
- */
+/** Bytes the console already holds for a partial upload of this file (0 when it can't be reached). */
 export async function uploadResumeSize(destination: string, filename: string): Promise<number> {
   try {
     const data = await request<{ size?: number }>(

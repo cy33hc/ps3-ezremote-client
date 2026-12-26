@@ -1340,11 +1340,8 @@ int FtpClient::GetRangeStream(const std::string &path, void *ctx, uint64_t offse
 			break;
 		}
 		remaining -= take;
-		// recv() can return a block that crosses the end of the requested
-		// range; those extra bytes belong to the next range and are discarded
-		// when the data connection is closed. That forced close makes the
-		// server reply with 425/426 ("transfer aborted") - expected, and
-		// FtpClose() consumes that reply. It is not a download failure.
+		// recv() can cross the range end; the extra bytes are discarded when the data connection closes
+		// (the 425/426 reply from that close is expected and consumed by FtpClose).
 	}
 
 	FtpClose(nData);

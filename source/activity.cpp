@@ -1,9 +1,7 @@
 #include <atomic>
 #include <stdint.h>
 
-// This toolchain's pthread.h must be included inside extern "C", otherwise
-// the declarations get C++ mangled names and fail to link (same pattern as
-// actions.h / http_server.h).
+// pthread.h must be included inside extern "C" or its declarations get C++ mangled names.
 extern "C" {
 #include <pthread.h>
 }
@@ -20,25 +18,18 @@ namespace
     // list must not grow forever.
     const size_t ACTIVITY_MAX_ENTRIES = 50;
 
-    // Speed estimation window: file copy and transfer callbacks advance the
-    // counter in large jumps, so the raw delta of a single call is a
-    // meaningless burst rate. The window only closes after at least this much
-    // time, making every update a true window average.
+    // Speed window: callbacks advance the counter in large jumps, so it only closes after a minimum interval.
     const uint64_t SPEED_MIN_WINDOW = 100000; // usec
     // EMA time constant for the window rates.
     const double SPEED_TAU = 1000000.0; // usec
 
     std::atomic<bool> shutdown_requested{false};
 
-    // Activity owned by the calling thread, set by Guard. The initializers
-    // must stay constant: constant-initialized TLS needs no dynamic init,
-    // matching the thread_local usage elsewhere in this codebase.
+    // Activity owned by the calling thread (set by Guard); constant-initialized thread_local, no dynamic init.
     thread_local uint64_t tls_activity_current_id = 0;
     thread_local int tls_activity_overwrite_type = -1;
 
-    // The PS3 libstdc++ has no usable std::mutex; the rest of this codebase
-    // (http_server.cpp, fs.cpp) locks with pthread directly. This wrapper
-    // keeps the lock_guard style of the original without pulling in <mutex>.
+    // PS3 libstdc++ has no usable std::mutex; pthread is used directly, this wrapper keeps lock_guard style.
     pthread_mutex_t activity_mutex = PTHREAD_MUTEX_INITIALIZER;
 
     class Lock
@@ -65,9 +56,7 @@ namespace
         return nullptr;
     }
 
-    // Caller holds activity_mutex. Stores the new counters and folds the
-    // sample into a smoothed speed estimate, so both UIs can show a rate
-    // without keeping their own history.
+    // Caller holds activity_mutex: stores the counters and folds the sample into the smoothed speed.
     void ApplyProgress(Activity *activity, uint64_t done, uint64_t total)
     {
         const uint64_t now = Util::GetTick();

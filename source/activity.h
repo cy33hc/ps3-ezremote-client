@@ -5,9 +5,7 @@
 #include <string>
 #include <vector>
 
-// Background work shared by the native UI and the web UI: copy, move, delete,
-// compress, extract, upload, download and install. Every worker thread registers
-// itself here so both front ends can show what is running and warn before exit.
+// Background work shared by the native and web UIs; workers register here so both can show and cancel it.
 enum ActivityKind
 {
     ACTIVITY_COPY,
@@ -73,9 +71,7 @@ struct Activity
 
 namespace Activities
 {
-    // Id of the activity owned by the calling thread, set by Guard. Kept in a
-    // constant-initialized thread_local (the pattern the rest of this codebase
-    // already uses) so nothing here ever needs dynamic TLS init.
+    // Activity id owned by the calling thread, set by Guard; constant-initialized thread_local.
     uint64_t CurrentId();
     void SetCurrentId(uint64_t id);
     int CurrentOverwriteType();

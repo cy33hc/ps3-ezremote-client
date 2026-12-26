@@ -28,9 +28,8 @@ public:
 
 private:
     bool PropFind(const std::string &path, int depth, CHTTPClient::HttpResponse &res);
-    // Uploads the tail of a local file with PATCH + Content-Range so an
-    // interrupted upload can resume onto a remote .part file. Returns -1 when
-    // the server rejects partial uploads, so callers do not retry.
+    // Uploads the tail of a local file with PATCH + Content-Range (resume onto a remote .part).
+    // Returns -1 when the server rejects partial uploads, so callers do not retry.
     int PatchUpload(const std::string &inputfile, const std::string &path, uint64_t offset);
     static size_t PatchReadCallback(void *buffer, size_t size, size_t nmemb, void *userdata);
 

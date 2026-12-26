@@ -52,10 +52,7 @@ namespace RemotePool
 
     static RemoteClient *AcquireLocked(const RemoteSettings &settings, const std::string &key);
 
-    // Waits until the site has room for another checked-out client; the mutex
-    // must be held. A leaked connection must not deadlock the site, so the
-    // wait is bounded. The platform's timed wait compares against wall-clock
-    // time, so the deadline comes from gettimeofday.
+    // Waits (under the mutex) for a free slot; bounded so a leaked connection can't deadlock the site.
     static bool WaitSlotLocked(const std::string &key)
     {
         if (pool_checked_out[key] < POOL_MAX_CHECKED_OUT)
@@ -264,10 +261,7 @@ namespace RemotePool
             idle.swap(pool_idle);
             pool_key.clear();
             pool_idle_since.clear();
-            // Active workers still hold their clients, but they belong to the
-            // session being closed and will be deleted when released. Their
-            // release will not decrement these counters anymore, so reset them
-            // for the next session.
+            // Workers still hold their clients; they belong to the closing session and will be deleted on release.
             pool_checked_out.clear();
             pthread_cond_broadcast(&pool_cv);
             pthread_mutex_unlock(&pool_mutex);

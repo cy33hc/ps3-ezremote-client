@@ -294,9 +294,7 @@ int SmbClient::GetRange(void *fp, void *buffer, uint64_t size, uint64_t offset)
 
 	smb2_lseek(smb2, in, offset, SEEK_SET, NULL);
 
-	// A single smb2_read delivers at most one response, capped by the
-	// server's max read size, so keep reading until the whole range has
-	// arrived instead of treating a short read as an error.
+	// A single smb2_read returns at most one response, so keep reading until the whole range arrives.
 	uint64_t remaining = size;
 	uint8_t *p = (uint8_t *)buffer;
 	while (remaining > 0)
@@ -331,9 +329,7 @@ int SmbClient::GetRangeStream(const std::string &ppath, void *ctx, uint64_t offs
 
 	smb2_lseek(smb2, in, offset, SEEK_SET, NULL);
 
-	// A single smb2_read delivers at most one response, capped by the
-	// server's max read size, so keep reading until the whole range has
-	// arrived instead of treating a short read as an error.
+	// A single smb2_read returns at most one response, so keep reading until the whole range arrives.
 	uint8_t *buff = (uint8_t *)malloc((size_t)max_read_size);
 	if (buff == NULL)
 	{

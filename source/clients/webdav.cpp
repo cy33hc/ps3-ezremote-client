@@ -415,7 +415,7 @@ int WebDAVClient::Copy(const std::string &from, const std::string &to)
     CHTTPClient::HttpResponse res;
 
     headers["Accept"] =  "*/*";
-    headers["Destination"] = GetFullPath(to);
+    headers["Destination"] = CHTTPClient::EncodeUrl(GetFullPath(to));
     std::string encode_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(from));
 
     if (client->CustomRequest("COPY", encode_url, headers, res))
@@ -433,7 +433,7 @@ int WebDAVClient::Move(const std::string &from, const std::string &to)
     CHTTPClient::HttpResponse res;
 
     headers["Accept"] =  "*/*";
-    headers["Destination"] = GetFullPath(to);
+    headers["Destination"] = CHTTPClient::EncodeUrl(GetFullPath(to));
     std::string encode_url = this->host_url + CHTTPClient::EncodeUrl(GetFullPath(from));
 
     if (client->CustomRequest("MOVE", encode_url, headers, res))

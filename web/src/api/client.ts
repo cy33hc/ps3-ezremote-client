@@ -263,12 +263,17 @@ export interface Settings {
   resumeFileSize: number;
   compressedFilePath: string;
   hasWebPassword: boolean;
+  hasAllDebridKey: boolean;
+  hasRealDebridKey: boolean;
 }
 
-/** Fields the console applies on save; `languages` and `hasWebPassword` are read-only. */
-export type SettingsPatch = Partial<Omit<Settings, "languages" | "hasWebPassword">> & {
+/** Fields the console applies on save; `languages` and the `has*` flags are read-only. */
+export type SettingsPatch = Partial<Omit<Settings, "languages" | "hasWebPassword" | "hasAllDebridKey" | "hasRealDebridKey">> & {
   /** Empty string removes the password; omit to keep the stored one. */
   webPassword?: string;
+  /** Omit to keep the stored key; an empty string clears it. */
+  alldebridApiKey?: string;
+  realdebridApiKey?: string;
 };
 
 export interface AuthStatus {

@@ -49,6 +49,10 @@
 #define CONFIG_HTTP_SERVER_COMPRESSED_FILE_PATH "compressed_files_path"
 #define CONFIG_HTTP_SERVER_WEB_PASSWORD "web_password"
 
+// Debrid API keys, stored encrypted under [Global] like the site passwords.
+#define CONFIG_ALLDEBRID_API_KEY "alldebrid_api_key"
+#define CONFIG_REALDEBRID_API_KEY "realdebrid_api_key"
+
 #define CONFIG_VERSION "config_version"
 #define CONFIG_VERSION_NUM 1
 
@@ -138,6 +142,9 @@ extern unsigned char cipher_key[32];
 extern unsigned char cipher_iv[16];
 extern bool show_hidden_files;
 extern char temp_folder[256];
+// Debrid API keys: decrypted in memory, encrypted in config.ini.
+extern char alldebrid_api_key[64];
+extern char realdebrid_api_key[64];
 extern bool show_hidden_files;
 extern bool show_activity_dialog;
 extern std::map<std::string, PS3Account> ps3_accounts;

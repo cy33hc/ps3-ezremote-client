@@ -1200,14 +1200,14 @@ namespace
         json_object_object_add(result, "headlessMode", json_object_new_boolean(0));
         json_object_object_add(result, "httpServerPort", json_object_new_int(http_server_port));
         json_object_object_add(result, "compressedFilePath", json_object_new_string(compressed_file_path));
-        json_object_object_add(result, "hasAllDebridKey", json_object_new_boolean(0));
+        json_object_object_add(result, "hasAllDebridKey", json_object_new_boolean(strlen(alldebrid_api_key) > 0));
         LoadWebPassword();
         pthread_mutex_lock(&g_auth_mutex);
         bool has_web_password = !g_web_password.empty();
         pthread_mutex_unlock(&g_auth_mutex);
         json_object_object_add(result, "hasWebPassword", json_object_new_boolean(has_web_password ? 1 : 0));
         json_object_object_add(result, "webSessionTimeout", json_object_new_int(0));
-        json_object_object_add(result, "hasRealDebridKey", json_object_new_boolean(0));
+        json_object_object_add(result, "hasRealDebridKey", json_object_new_boolean(strlen(realdebrid_api_key) > 0));
 
         const char *str = json_object_to_json_string(result);
         enum MHD_Result ret = SendJson(connection, MHD_HTTP_OK, str);
@@ -1229,6 +1229,20 @@ namespace
         text = JsonStr(body, "compressedFilePath");
         if (text != nullptr && text[0] == '/')
             snprintf(compressed_file_path, sizeof(compressed_file_path), "%s", text);
+
+        // Debrid API keys: an absent field keeps the stored secret, an empty
+        // string clears it. SaveGlobalConfig() below persists them encrypted.
+        if (JsonGet(body, "alldebridApiKey") != nullptr)
+        {
+            const char *api_key = JsonStr(body, "alldebridApiKey");
+            snprintf(alldebrid_api_key, sizeof(alldebrid_api_key), "%s", api_key == nullptr ? "" : api_key);
+        }
+
+        if (JsonGet(body, "realdebridApiKey") != nullptr)
+        {
+            const char *api_key = JsonStr(body, "realdebridApiKey");
+            snprintf(realdebrid_api_key, sizeof(realdebrid_api_key), "%s", api_key == nullptr ? "" : api_key);
+        }
 
         if (JsonGet(body, "showHiddenFiles") != nullptr)
             show_hidden_files = JsonBool(body, "showHiddenFiles");

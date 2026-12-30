@@ -34,7 +34,7 @@ SCETOOL_FLAGS	+=
 #---------------------------------------------------------------------------------
 TARGET		:=	$(notdir $(CURDIR))
 BUILD		:=	build
-SOURCES		:=	source source/imgui source/clients source/pugixml source/server
+SOURCES		:=	source source/imgui source/clients source/filehost source/pugixml source/server
 DATA		:=	data
 SHADERS		:=	shaders
 INCLUDES	:=	source source/imgui source/clients source/pugixml source/server

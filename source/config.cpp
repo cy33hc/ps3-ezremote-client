@@ -40,6 +40,8 @@ int max_edit_file_size;
 bool show_hidden_files;
 bool show_activity_dialog = true;
 char temp_folder[256];
+char alldebrid_api_key[64];
+char realdebrid_api_key[64];
 char favorite_urls[MAX_FAVORITE_URLS][512];
 std::map<std::string, PS3Account> ps3_accounts;
 PS3Account *selected_ps3account;
@@ -239,6 +241,35 @@ namespace CONFIG
         sprintf(temp_folder, ReadString(CONFIG_GLOBAL, CONFIG_TMP_FOLDER_PATH, TMP_FOLDER_PATH));
         WriteString(CONFIG_GLOBAL, CONFIG_TMP_FOLDER_PATH, temp_folder);
 
+        // Debrid API keys: stored encrypted like the site passwords; a stored
+        // value that fails to decrypt is treated as legacy plaintext and
+        // re-encrypted on the way back out.
+        std::string stored_alldebrid_key = ReadString(CONFIG_GLOBAL, CONFIG_ALLDEBRID_API_KEY, "");
+        if (!stored_alldebrid_key.empty())
+        {
+            std::string decrypted_key;
+            if (Decrypt(stored_alldebrid_key, decrypted_key) == 0)
+                decrypted_key = stored_alldebrid_key;
+            snprintf(alldebrid_api_key, sizeof(alldebrid_api_key), "%s", decrypted_key.c_str());
+            std::string encrypted_key;
+            if (Encrypt(alldebrid_api_key, encrypted_key) == 0)
+                encrypted_key = alldebrid_api_key;
+            WriteString(CONFIG_GLOBAL, CONFIG_ALLDEBRID_API_KEY, encrypted_key.c_str());
+        }
+
+        std::string stored_realdebrid_key = ReadString(CONFIG_GLOBAL, CONFIG_REALDEBRID_API_KEY, "");
+        if (!stored_realdebrid_key.empty())
+        {
+            std::string decrypted_key;
+            if (Decrypt(stored_realdebrid_key, decrypted_key) == 0)
+                decrypted_key = stored_realdebrid_key;
+            snprintf(realdebrid_api_key, sizeof(realdebrid_api_key), "%s", decrypted_key.c_str());
+            std::string encrypted_key;
+            if (Encrypt(realdebrid_api_key, encrypted_key) == 0)
+                encrypted_key = realdebrid_api_key;
+            WriteString(CONFIG_GLOBAL, CONFIG_REALDEBRID_API_KEY, encrypted_key.c_str());
+        }
+
         if (!FS::FolderExists(temp_folder))
         {
             FS::MkDirs(temp_folder);
@@ -406,6 +437,23 @@ namespace CONFIG
         WriteInt(last_site, CONFIG_PARALLEL_DOWNLOAD_THREADS, remote_settings->parallel_download_threads);
         if (selected_ps3account != nullptr)
             WriteString(CONFIG_GLOBAL, CONFIG_PS3_ACCOUNT, selected_ps3account->account_id);
+
+        // Debrid API keys persist encrypted; an empty key clears the value.
+        std::string encrypted_api_key;
+        if (strlen(alldebrid_api_key) > 0)
+        {
+            if (Encrypt(alldebrid_api_key, encrypted_api_key) == 0)
+                encrypted_api_key = alldebrid_api_key;
+        }
+        WriteString(CONFIG_GLOBAL, CONFIG_ALLDEBRID_API_KEY, encrypted_api_key.c_str());
+
+        encrypted_api_key.clear();
+        if (strlen(realdebrid_api_key) > 0)
+        {
+            if (Encrypt(realdebrid_api_key, encrypted_api_key) == 0)
+                encrypted_api_key = realdebrid_api_key;
+        }
+        WriteString(CONFIG_GLOBAL, CONFIG_REALDEBRID_API_KEY, encrypted_api_key.c_str());
 
         WriteIniFile(CONFIG_INI_FILE);
         CloseIniFile();

@@ -1884,7 +1884,9 @@ namespace Windows
             ImGui::OpenPopup(lang_strings[STR_SETTINGS]);
 
             ImGui::SetNextWindowPos(ImVec2(420, 50));
-            ImGui::SetNextWindowSizeConstraints(ImVec2(400, 80), ImVec2(400, 500), NULL, NULL);
+            // 620px max height leaves room for the debrid key sections below
+            // (the popup has no scrollbar).
+            ImGui::SetNextWindowSizeConstraints(ImVec2(400, 80), ImVec2(400, 620), NULL, NULL);
             if (ImGui::BeginPopupModal(lang_strings[STR_SETTINGS], NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoScrollbar))
             {
                 char id[192];
@@ -2041,6 +2043,49 @@ namespace Windows
                     ime_callback = SingleValueImeCallback;
                     ime_after_update = AfterParallelThreadsCallback;
                     Dialog::initImeDialog(lang_strings[STR_PARALLEL_DOWNLOADS], parallel_threads_text, ime_field_size, OSK_PANEL_TYPE_DEFAULT, 50, 50);
+                    gui_mode = GUI_MODE_IME;
+                }
+
+                ImGui::Separator();
+                ImGui::TextColored(colors[ImGuiCol_ButtonHovered], "%s", lang_strings[STR_ALLDEBRID]);
+                ImGui::Separator();
+                ImGui::SetCursorPosX(posX + 5);
+                ImGui::Text("%s", lang_strings[STR_API_KEY]);
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(posX + 290);
+                // Masked like the connection window's password field; the
+                // on-screen keyboard edits the decrypted global in place.
+                if (strlen(alldebrid_api_key) > 0)
+                    sprintf(id, "********##alldebrid_api_key");
+                else
+                    sprintf(id, "##alldebrid_api_key");
+                if (ImGui::Button(id, ImVec2(95, 0)))
+                {
+                    ResetImeCallbacks();
+                    ime_single_field = alldebrid_api_key;
+                    ime_field_size = 63;
+                    ime_callback = SingleValueImeCallback;
+                    Dialog::initImeDialog(lang_strings[STR_API_KEY], alldebrid_api_key, 63, OSK_PANEL_TYPE_DEFAULT, 50, 50);
+                    gui_mode = GUI_MODE_IME;
+                }
+
+                ImGui::TextColored(colors[ImGuiCol_ButtonHovered], "%s", lang_strings[STR_REALDEBRID]);
+                ImGui::Separator();
+                ImGui::SetCursorPosX(posX + 5);
+                ImGui::Text("%s", lang_strings[STR_API_KEY]);
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(posX + 290);
+                if (strlen(realdebrid_api_key) > 0)
+                    sprintf(id, "********##realdebrid_api_key");
+                else
+                    sprintf(id, "##realdebrid_api_key");
+                if (ImGui::Button(id, ImVec2(95, 0)))
+                {
+                    ResetImeCallbacks();
+                    ime_single_field = realdebrid_api_key;
+                    ime_field_size = 63;
+                    ime_callback = SingleValueImeCallback;
+                    Dialog::initImeDialog(lang_strings[STR_API_KEY], realdebrid_api_key, 63, OSK_PANEL_TYPE_DEFAULT, 50, 50);
                     gui_mode = GUI_MODE_IME;
                 }
 

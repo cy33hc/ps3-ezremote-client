@@ -1649,12 +1649,26 @@ namespace
         if (FS::FileExists(zip_path.c_str()))
             FS::Rm(zip_path.c_str());
 
+        // Tracked through the zip phase; the Guard ends the activity once the
+        // response is queued for streaming.
+        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB);
+
         zip_t *zf = zip_open(zip_path.c_str(), ZIP_CREATE, NULL);
         if (zf == NULL)
-            return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
-
-        for (size_t i = 0; i < collector.items.size(); i++)
         {
+            activity.fail("Failed to create zip");
+            return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
+        }
+
+        const size_t len = collector.items.size();
+        for (size_t i = 0; i < len; i++)
+        {
+            if (Activities::Stopped())
+                break;
+
+            // "Cancelled 3/5" counts.
+            Activities::CountCurrent((uint32_t)i, (uint32_t)len);
+
             const std::string &src = collector.items[i];
             const size_t slash_pos = src.find_last_of('/');
             const int ret = ZipUtil::ZipAddPath(zf, src, slash_pos != std::string::npos ? (int)(slash_pos + 1) : 1);
@@ -1662,9 +1676,19 @@ namespace
             {
                 zip_close(zf);
                 FS::Rm(zip_path.c_str());
+                activity.fail("Failed to create zip file");
                 return Failed(connection, MHD_HTTP_OK, "Failed to create zip file");
             }
         }
+
+        // Cancelled: discard the partial archive (unlike compress, which keeps it).
+        if (Activities::Stopped())
+        {
+            zip_close(zf);
+            FS::Rm(zip_path.c_str());
+            return Failed(connection, MHD_HTTP_OK, "Cancelled");
+        }
+
         zip_close(zf);
 
         const int64_t size = FS::GetSize(zip_path);
@@ -1672,6 +1696,7 @@ namespace
         if (size < 0 || fd < 0)
         {
             FS::Rm(zip_path.c_str());
+            activity.fail("Failed to create zip file");
             return Failed(connection, MHD_HTTP_OK, "Failed to create zip file");
         }
 

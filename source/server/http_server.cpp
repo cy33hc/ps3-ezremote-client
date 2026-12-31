@@ -46,6 +46,10 @@ namespace
 
     // State shared with stop the server.
     std::atomic<bool> g_stop_requested{false};
+    // Set once a stop is under way; HandleDownloadMultiple refuses new zip
+    // jobs from then on, so no connection can be suspended behind the stop
+    // path's back (MHD_stop_daemon() panics while any is suspended).
+    std::atomic<bool> g_stopping{false};
     std::atomic<bool> g_server_running{false};
     std::atomic<bool> g_thread_active{false};
     std::atomic<int> g_start_result{0}; // 0 pending, 1 started, -1 failed
@@ -1819,7 +1823,168 @@ namespace
         return MHD_YES;
     }
 
-    // GET /__local__/downloadMultiple — zips the selection into a temp archive, streams it, deletes it.
+    // ---------- /__local__/ downloadMultiple worker ----------
+    // The zip phase runs on a worker thread (like LocalJobThread) so the poll
+    // thread stays free while a big selection compresses: the webui keeps
+    // answering -- activities, cancel, everything -- and cancellation actually
+    // reaches the worker. MHD only lets another thread queue a response on a
+    // suspended connection, so the handler suspends it before returning and
+    // the worker queues the streamed archive (or the cancel/error envelope)
+    // and resumes it; the daemon thread then does the actual send. The daemon
+    // runs with MHD_ALLOW_SUSPEND_RESUME for this.
+    struct DownloadZipJob
+    {
+        uint64_t activity_id;
+        struct MHD_Connection *connection; // suspended; the worker resumes it
+        std::string zip_path;
+        std::string to_filename; // the name the browser receives
+        std::vector<std::string> items;
+    };
+
+    // Activity ids of the in-flight downloadMultiple workers -- the only
+    // handlers that hold an MHD connection suspended. The stop path cancels
+    // and waits for these before MHD_stop_daemon(), which panics while any
+    // connection is suspended; cancelling is also the only abort that reaches
+    // inside a file being zipped (ZipAddFile polls Activities::Stopped() per
+    // chunk). Registered by the handler, forgotten by the worker (and by the
+    // handler when the thread cannot start).
+    pthread_mutex_t g_zip_mutex = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint64_t> g_zip_activity_ids;
+
+    void ZipActivityForget(uint64_t activity_id)
+    {
+        pthread_mutex_lock(&g_zip_mutex);
+        for (std::vector<uint64_t>::iterator it = g_zip_activity_ids.begin();
+             it != g_zip_activity_ids.end(); ++it)
+        {
+            if (*it == activity_id)
+            {
+                g_zip_activity_ids.erase(it);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_zip_mutex);
+    }
+
+    void *DownloadZipThread(void *argp)
+    {
+        DownloadZipJob *job = static_cast<DownloadZipJob *>(argp);
+        Activities::SetCurrentId(job->activity_id);
+
+        int state = ACTIVITY_DONE;
+        std::string error; // empty on success and on cancel
+
+        struct archive *zf = archive_write_new();
+        bool opened = false;
+        if (zf != NULL)
+        {
+            archive_write_set_format_zip(zf);
+            opened = archive_write_open_filename(zf, job->zip_path.c_str()) >= ARCHIVE_OK;
+            if (!opened)
+                archive_write_free(zf);
+        }
+
+        if (zf == NULL || !opened)
+        {
+            state = ACTIVITY_FAILED;
+            error = "Failed to create zip";
+        }
+        else
+        {
+            bool cancelled = false;
+            bool failed = false;
+            const size_t len = job->items.size();
+            for (size_t i = 0; i < len; i++)
+            {
+                if (Activities::Stopped())
+                {
+                    cancelled = true;
+                    break;
+                }
+
+                // "Cancelled 3/5" counts.
+                Activities::CountCurrent((uint32_t)i, (uint32_t)len);
+
+                const std::string src = TrimSlash(job->items[i]);
+                const size_t slash_pos = src.find_last_of('/');
+                const int ret = ZipUtil::ZipAddPath(zf, src,
+                                                    slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
+                if (ret == 2)
+                {
+                    // Cancelled inside a file: the entry is truncated, so the
+                    // archive is dropped like on any other cancel.
+                    cancelled = true;
+                    break;
+                }
+                if (ret <= 0)
+                {
+                    failed = true;
+                    break;
+                }
+            }
+
+            // Finalizes the zip (central directory included).
+            archive_write_free(zf);
+
+            if (cancelled)
+            {
+                // Drop the partial archive; the fetch is answered with the
+                // cancel envelope so the UI toasts instead of saving.
+                FS::Rm(job->zip_path.c_str());
+                state = ACTIVITY_CANCELLED;
+            }
+            else if (failed)
+            {
+                FS::Rm(job->zip_path.c_str());
+                state = ACTIVITY_FAILED;
+                error = "Failed to create zip file";
+            }
+            else
+            {
+                // Stream the finished archive. DownloadFree deletes it (and
+                // closes the fd) when MHD is done with the response --
+                // including when the client gave up and the connection was
+                // closed before the response went out.
+                const int64_t size = FS::GetSize(job->zip_path.c_str());
+                const int fd = FS::OpenRead(job->zip_path.c_str());
+                if (size < 0 || fd < 0)
+                {
+                    FS::Rm(job->zip_path.c_str());
+                    state = ACTIVITY_FAILED;
+                    error = "Failed to create zip file";
+                }
+                else
+                {
+                    DownloadState *dl = new DownloadState();
+                    dl->fd = fd;
+                    dl->base = 0;
+                    dl->temp_path = job->zip_path;
+                    QueueDownload(job->connection, dl, &DownloadReader, &DownloadFree,
+                                  static_cast<uint64_t>(size), job->to_filename,
+                                  MHD_HTTP_OK, std::string());
+                }
+            }
+        }
+
+        if (state == ACTIVITY_CANCELLED)
+            Failed(job->connection, MHD_HTTP_OK, "Cancelled");
+        else if (state == ACTIVITY_FAILED)
+            Failed(job->connection, MHD_HTTP_OK, error);
+
+        // Resume before finishing: the stop path keys off the activity list,
+        // and MHD_stop_daemon() drains recently resumed connections itself --
+        // either way the daemon must not see this one still suspended.
+        MHD_resume_connection(job->connection);
+        Activities::Finish(job->activity_id, state, error);
+        ZipActivityForget(job->activity_id);
+
+        delete job;
+        return nullptr;
+    }
+
+    // GET /__local__/downloadMultiple — zips the selection into a temp archive
+    // on a worker thread, then streams it and deletes it. The connection is
+    // suspended while the worker runs (see DownloadZipThread).
     enum MHD_Result HandleDownloadMultiple(struct MHD_Connection *connection)
     {
         ItemCollector collector;
@@ -1828,6 +1993,11 @@ namespace
 
         if (collector.items.empty() || to_filename.empty())
             return Failed(connection, MHD_HTTP_OK, "Required items and toFilename parameter missing");
+
+        // A stop is under way: answering synchronously keeps the daemon from
+        // being stopped with a suspended connection (see g_stopping).
+        if (g_stopping.load())
+            return Failed(connection, MHD_HTTP_OK, "Server is stopping");
 
         // The name is appended to the archive folder; keep it inside it.
         if (to_filename.find('/') != std::string::npos || to_filename == "." || to_filename == "..")
@@ -1841,80 +2011,45 @@ namespace
         if (!FS::FolderExists(folder.c_str()))
             FS::MkDirs(folder.c_str());
 
-        const std::string zip_path = TrimSlash(folder) + "/" + to_filename;
+        // Tracked through the zip phase; the worker finishes it after queueing
+        // the response.
+        const uint64_t activity_id = Activities::Begin(ACTIVITY_DOWNLOAD, STR_COMPRESS_FOR_DL_MSG,
+                                                       ACTIVITY_WEB, ACTIVITY_LOCAL);
 
-        // Start from a clean archive: the writer truncates an existing file,
-        // but remove it anyway so a failed run never leaves a stale zip.
-        if (FS::FileExists(zip_path.c_str()))
-            FS::Rm(zip_path.c_str());
+        // Unique on-disk name: workers run concurrently now, and two requests
+        // with the same toFilename must not share (or delete) each other's
+        // archive. The browser still receives toFilename via Content-Disposition.
+        const std::string zip_path =
+            TrimSlash(folder) + "/" + to_filename + "." + std::to_string(activity_id);
 
-        // Tracked through the zip phase; the Guard ends the activity once the
-        // response is queued for streaming.
-        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_COMPRESS_FOR_DL_MSG, ACTIVITY_WEB);
+        DownloadZipJob *job = new DownloadZipJob();
+        job->activity_id = activity_id;
+        job->connection = connection;
+        job->zip_path = zip_path;
+        job->to_filename = to_filename;
+        job->items = collector.items;
 
-        struct archive *zf = archive_write_new();
-        if (zf == NULL)
+        pthread_mutex_lock(&g_zip_mutex);
+        g_zip_activity_ids.push_back(activity_id);
+        pthread_mutex_unlock(&g_zip_mutex);
+
+        // Hold the connection for the worker: only a suspended connection may
+        // be answered from another thread.
+        MHD_suspend_connection(connection);
+
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, DownloadZipThread, job) != 0)
         {
-            activity.fail("Failed to create zip");
-            return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
+            ZipActivityForget(activity_id);
+            delete job;
+            Failed(connection, MHD_HTTP_OK, "Could not start the download");
+            Activities::Finish(activity_id, ACTIVITY_FAILED, "Could not start the download");
+            MHD_resume_connection(connection);
+            return MHD_YES;
         }
+        pthread_detach(tid);
 
-        archive_write_set_format_zip(zf);
-        if (archive_write_open_filename(zf, zip_path.c_str()) < ARCHIVE_OK)
-        {
-            archive_write_free(zf);
-            activity.fail("Failed to create zip");
-            return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
-        }
-
-        const size_t len = collector.items.size();
-        for (size_t i = 0; i < len; i++)
-        {
-            if (Activities::Stopped())
-                break;
-
-            // "Cancelled 3/5" counts.
-            Activities::CountCurrent((uint32_t)i, (uint32_t)len);
-
-            const std::string src = TrimSlash(collector.items[i]);
-            const size_t slash_pos = src.find_last_of('/');
-            const int ret = ZipUtil::ZipAddPath(zf, src, slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
-            if (ret <= 0)
-            {
-                // Frees the archive and discards the partial file.
-                archive_write_free(zf);
-                FS::Rm(zip_path.c_str());
-                activity.fail("Failed to create zip file");
-                return Failed(connection, MHD_HTTP_OK, "Failed to create zip file");
-            }
-        }
-
-        // Cancelled: discard the partial archive.
-        if (Activities::Stopped())
-        {
-            archive_write_free(zf);
-            FS::Rm(zip_path.c_str());
-            return Failed(connection, MHD_HTTP_OK, "Cancelled");
-        }
-
-        // Finalizes the zip (central directory included).
-        archive_write_free(zf);
-
-        const int64_t size = FS::GetSize(zip_path);
-        const int fd = FS::OpenRead(zip_path);
-        if (size < 0 || fd < 0)
-        {
-            FS::Rm(zip_path.c_str());
-            activity.fail("Failed to create zip file");
-            return Failed(connection, MHD_HTTP_OK, "Failed to create zip file");
-        }
-
-        DownloadState *state = new DownloadState();
-        state->fd = fd;
-        state->base = 0;
-        state->temp_path = zip_path; // deleted by DownloadFree after streaming
-        return QueueDownload(connection, state, &DownloadReader, &DownloadFree,
-                             static_cast<uint64_t>(size), to_filename, MHD_HTTP_OK, std::string());
+        return MHD_YES;
     }
 
     // GET /__local__/uploadResumeSize?destination=&filename= — bytes already
@@ -4258,7 +4393,9 @@ namespace HttpServer
 
         g_thread_active.store(true);
 
-        g_daemon = MHD_start_daemon(MHD_USE_POLL_INTERNAL_THREAD,
+        // MHD_ALLOW_SUSPEND_RESUME: downloadMultiple suspends its connection
+        // while a worker zips, then queues the response from that thread.
+        g_daemon = MHD_start_daemon(MHD_USE_POLL_INTERNAL_THREAD | MHD_ALLOW_SUSPEND_RESUME,
                                     http_server_port,
                                     nullptr, nullptr,
                                     &HandleRequest, nullptr,
@@ -4281,6 +4418,25 @@ namespace HttpServer
         // Let the /stop response finish leaving the socket before closing.
         usleep(100000);
 
+        // No new suspended connections from here on.
+        g_stopping.store(true);
+
+        // Cancel the in-flight downloadMultiple workers: each holds a
+        // suspended connection and MHD_stop_daemon() panics while any is
+        // suspended. They abort within one zip chunk once cancelled; wait a
+        // bounded moment for them to finish, whichever stop path got here.
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            pthread_mutex_lock(&g_zip_mutex);
+            std::vector<uint64_t> ids = g_zip_activity_ids;
+            pthread_mutex_unlock(&g_zip_mutex);
+            if (ids.empty())
+                break;
+            for (size_t i = 0; i < ids.size(); i++)
+                Activities::Cancel(ids[i]);
+            usleep(20000);
+        }
+
         MHD_stop_daemon(g_daemon);
         g_daemon = nullptr;
         g_server_running.store(false);
@@ -4298,6 +4454,7 @@ namespace HttpServer
             return true;
         }
         g_stop_requested.store(false);
+        g_stopping.store(false);
         g_start_result.store(0);
         g_thread_active.store(true);
         pthread_mutex_unlock(&g_state_mutex);

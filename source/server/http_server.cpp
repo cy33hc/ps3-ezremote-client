@@ -702,7 +702,7 @@ namespace
                     // "Cancelled 3/5" counts.
                     Activities::CountCurrent((uint32_t)i, (uint32_t)job->sources.size());
 
-                    const std::string &src = job->sources[i];
+                    const std::string src = TrimSlash(job->sources[i]);
                     const size_t slash_pos = src.find_last_of('/');
                     const int ret = ZipUtil::ZipAddPath(zf, src,
                                                         slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
@@ -1850,7 +1850,7 @@ namespace
 
         // Tracked through the zip phase; the Guard ends the activity once the
         // response is queued for streaming.
-        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB);
+        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_COMPRESS_FOR_DL_MSG, ACTIVITY_WEB);
 
         struct archive *zf = archive_write_new();
         if (zf == NULL)
@@ -1876,7 +1876,7 @@ namespace
             // "Cancelled 3/5" counts.
             Activities::CountCurrent((uint32_t)i, (uint32_t)len);
 
-            const std::string &src = collector.items[i];
+            const std::string src = TrimSlash(collector.items[i]);
             const size_t slash_pos = src.find_last_of('/');
             const int ret = ZipUtil::ZipAddPath(zf, src, slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
             if (ret <= 0)

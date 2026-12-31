@@ -195,6 +195,7 @@ char lang_strings[LANG_STRINGS_NUM][LANG_STR_SIZE] = {
 	"Show activities dialog on new activity",												// STR_SHOW_ACTIVITIES_DIALOG
 	"Cancelling…",																						// STR_CANCELLING
 	"Cannot perform operation while activity is in progress",							// STR_ACTIVITY_IN_PROGRESS_MSG
+	"Compressing items into zip for download",												// STR_COMPRESS_FOR_DL_MSG
 };
 
 bool needs_extended_font = false;

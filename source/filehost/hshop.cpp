@@ -1,4 +1,3 @@
-#include <regex>
 #include <lexbor/html/parser.h>
 #include <lexbor/dom/interfaces/element.h>
 #include "httpclient/HTTPClient.h"
@@ -12,13 +11,15 @@ HShopHost::HShopHost(const std::string &url) : FileHost(url)
     SetReferer(UrlOrigin(url));
 }
 
+bool HShopHost::MatchesUrl(const std::string &url)
+{
+    static const std::string prefix = "https://hshop.erista.me/t/";
+    return url.size() > prefix.size() && url.compare(0, prefix.size(), prefix) == 0;
+}
+
 bool HShopHost::IsValidUrl()
 {
-    std::regex regex(HSHOP_REGEX);
-
-    if (std::regex_match(url, regex))
-        return true;
-    return false;
+    return MatchesUrl(url);
 }
 
 std::string HShopHost::GetDownloadUrl()

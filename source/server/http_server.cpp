@@ -276,16 +276,15 @@ namespace
         bool to_remote = true; // copy_from_local vs copy_from_remote
     };
 
-    // Worker for a resolved URL download; detached so a large file doesn't
-    // block the HTTP thread.
+    // Worker for a URL download; detached so the FileHost resolution, the
+    // size/range probe and the transfer never block the poll thread.
     struct UrlDownloadJob
     {
-        std::string host;
-        std::string path;
-        std::string referer;
+        uint64_t activity_id;
+        std::string url; // original URL; the worker resolves it through FileHost
+        bool use_alldebrid = false;
+        bool use_realdebrid = false;
         std::string dest;
-        uint64_t total_size = 0;
-        bool resumable = false;
         int retries = DEFAULT_TRANSFER_RETRIES;
         int num_threads = 1;
     };
@@ -3968,54 +3967,115 @@ namespace
     void *UrlDownloadThread(void *argp)
     {
         UrlDownloadJob *job = static_cast<UrlDownloadJob *>(argp);
-        // Web-origin download; progress feeds the tracker, cancellation takes effect between retries.
-        Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB, ACTIVITY_LOCAL);
+        Activities::SetCurrentId(job->activity_id);
 
-        bool ok = false;
-        if (job->resumable && job->total_size > 0)
+        int state = ACTIVITY_DONE;
+        std::string error;
+
+        // Resolve the URL through the FileHost pipeline (debrid API calls,
+        // host scraping) and probe size + range support here, off the poll
+        // thread; the handler only does the cheap local checks.
+        std::string host;
+        std::string path;
+        std::string referer;
+        uint64_t total_size = 0;
+        bool resumable = false;
+        bool resolved = false;
+
+        FileHost *filehost = FileHost::getFileHost(job->url, job->use_alldebrid, job->use_realdebrid);
+        const std::string download_url = filehost->GetDownloadUrl();
+        referer = filehost->GetReferer();
+        delete filehost;
+
+        if (download_url.empty())
         {
-            if (job->num_threads > 1)
-            {
-                ok = Actions::DownloadFileParallelUrl(job->host.c_str(), job->referer.c_str(), job->path.c_str(),
-                                                      job->dest.c_str(), job->total_size, job->num_threads,
-                                                      job->retries, nullptr, nullptr) == 1;
-            }
-            else
-            {
-                // Carries its own retries; no outer loop.
-                BaseClient client;
-                client.SetReferer(job->referer);
-                if (client.Connect(job->host, "", ""))
-                    ok = Actions::DownloadFileResumable(&client, job->path.c_str(), job->dest.c_str(),
-                                                        job->total_size, job->retries) == 1;
-            }
+            state = ACTIVITY_FAILED;
+            error = "Couldn't extract download url";
+        }
+        else if (!SplitHttpUrl(download_url, &host, &path))
+        {
+            state = ACTIVITY_FAILED;
+            error = "InValid URL";
         }
         else
         {
-            for (int attempt = 0; attempt <= job->retries; attempt++)
+            // Probe size and range; dead links fail here instead of mid-download.
+            int64_t file_size = 0;
+            BaseClient probe;
+            probe.SetReferer(referer);
+            probe.Connect(host, "", "");
+            // ps3's Size reports through int64_t; a non-positive size is a dead link.
+            if (!probe.Size(path, &file_size) || file_size <= 0)
             {
-                if (Activities::Stopped())
-                    break;
-
-                BaseClient client;
-                client.SetReferer(job->referer);
-                if (client.Connect(job->host, "", "") && client.Get(job->dest, job->path) != 0)
-                {
-                    ok = true;
-                    break;
-                }
+                state = ACTIVITY_FAILED;
+                error = "Could not determine the file size from the download host";
+            }
+            else
+            {
+                total_size = (uint64_t)file_size;
+                resumable = probe.SupportsRange(path);
+                resolved = true;
             }
         }
 
-        if (!ok && !Activities::Stopped())
-            activity.fail("Failed to download");
+        if (resolved)
+        {
+            // Web-origin download; progress feeds the tracker, cancellation
+            // takes effect between retries.
+            bool ok = false;
+            if (resumable && total_size > 0)
+            {
+                if (job->num_threads > 1)
+                {
+                    ok = Actions::DownloadFileParallelUrl(host.c_str(), referer.c_str(), path.c_str(),
+                                                          job->dest.c_str(), total_size, job->num_threads,
+                                                          job->retries, nullptr, nullptr) == 1;
+                }
+                else
+                {
+                    // Carries its own retries; no outer loop.
+                    BaseClient client;
+                    client.SetReferer(referer);
+                    if (client.Connect(host, "", ""))
+                        ok = Actions::DownloadFileResumable(&client, path.c_str(), job->dest.c_str(),
+                                                            total_size, job->retries) == 1;
+                }
+            }
+            else
+            {
+                for (int attempt = 0; attempt <= job->retries; attempt++)
+                {
+                    if (Activities::Stopped())
+                        break;
 
+                    BaseClient client;
+                    client.SetReferer(referer);
+                    if (client.Connect(host, "", "") && client.Get(job->dest, path) != 0)
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+
+            if (Activities::Stopped())
+                state = ACTIVITY_CANCELLED;
+            else if (!ok)
+            {
+                state = ACTIVITY_FAILED;
+                error = "Failed to download";
+            }
+        }
+
+        Activities::Finish(job->activity_id, state, error);
         delete job;
         return nullptr;
     }
 
-    // POST /__local__/download_url — resolves the URL through the FileHost
-    // pipeline and downloads it to a local file as a web-origin activity.
+    // POST /__local__/download_url — validates the request and starts the
+    // download on a worker thread; the FileHost resolution, the size/range
+    // probe and the transfer all run there, off the poll thread. The response
+    // carries the activity id to follow.
     enum MHD_Result HandleDownloadUrl(struct MHD_Connection *connection, json_object *body)
     {
         const char *url_param = JsonStr(body, "url");
@@ -4029,49 +4089,20 @@ namespace
         if ((use_alldebrid && strlen(alldebrid_api_key) == 0) || (use_realdebrid && strlen(realdebrid_api_key) == 0))
             return Failed(connection, MHD_HTTP_OK, "To use this function, an API Key needs to be configured in the ezRemote Client settings");
 
+        // Cheap local checks stay on the request thread; anything with a
+        // network round trip runs on the worker (see UrlDownloadThread).
         std::string url = url_param;
         FileHost *filehost = FileHost::getFileHost(url, use_alldebrid, use_realdebrid);
-
-        if (!filehost->IsValidUrl())
-        {
-            delete filehost;
-            return Failed(connection, MHD_HTTP_OK, "InValid URL");
-        }
-
-        std::string download_url = filehost->GetDownloadUrl();
-        std::string referer = filehost->GetReferer();
-        if (download_url.empty())
-        {
-            delete filehost;
-            return Failed(connection, MHD_HTTP_OK, "Couldn't extract download url");
-        }
+        const bool valid_url = filehost->IsValidUrl();
         delete filehost;
-
-        std::string host;
-        std::string path;
-        if (!SplitHttpUrl(download_url, &host, &path))
+        if (!valid_url)
             return Failed(connection, MHD_HTTP_OK, "InValid URL");
-
-        // Probe size and range support up front; dead links fail immediately.
-        int64_t file_size = 0;
-        bool resumable = false;
-        {
-            BaseClient probe;
-            probe.SetReferer(referer);
-            probe.Connect(host, "", "");
-            // ps3's Size reports through int64_t; a non-positive size is a dead link.
-            if (!probe.Size(path, &file_size) || file_size <= 0)
-                return Failed(connection, MHD_HTTP_OK, "Could not determine the file size from the download host");
-            resumable = probe.SupportsRange(path);
-        }
 
         UrlDownloadJob *job = new UrlDownloadJob();
-        job->host = host;
-        job->path = path;
-        job->referer = referer;
+        job->url = url;
+        job->use_alldebrid = use_alldebrid;
+        job->use_realdebrid = use_realdebrid;
         job->dest = dest_param;
-        job->total_size = (uint64_t)file_size;
-        job->resumable = resumable;
 
         json_object *retries_obj = JsonGet(body, "retries");
         if (retries_obj != nullptr)
@@ -4087,15 +4118,19 @@ namespace
             job->num_threads = threads < 1 ? 1 : (threads > MAX_PARALLEL_DOWNLOAD_THREADS ? MAX_PARALLEL_DOWNLOAD_THREADS : threads);
         }
 
+        job->activity_id = Activities::Begin(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB, ACTIVITY_LOCAL);
+
+        const uint64_t activity_id = job->activity_id;
         pthread_t tid;
         if (pthread_create(&tid, nullptr, UrlDownloadThread, job) != 0)
         {
             delete job;
+            Activities::Finish(activity_id, ACTIVITY_FAILED, "Could not start the download");
             return Failed(connection, MHD_HTTP_OK, "Failed to download");
         }
         pthread_detach(tid);
 
-        return Success(connection);
+        return SuccessStarted(connection, activity_id);
     }
 
     enum MHD_Result HandleRemoteGet(struct MHD_Connection *connection, const char *url)

@@ -3,16 +3,14 @@
 
 #include "filehost.h"
 
-// Shared with FileHost::getFileHost (filehost.cpp) so the factory and
-// PixelDrainHost::IsValidUrl validate the same URL pattern.
-#define PIXELDRAIN_REGEX "https:\\/\\/pixeldrain\\.com\\/u\\/(.*)"
-
 class PixelDrainHost : public FileHost
 {
 public:
     PixelDrainHost(const std::string &url);
     bool IsValidUrl();
     std::string GetDownloadUrl();
+
+    static bool MatchesUrl(const std::string &url);
 };
 
 #endif

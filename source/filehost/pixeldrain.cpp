@@ -1,4 +1,3 @@
-#include <regex>
 #include <lexbor/html/parser.h>
 #include <lexbor/dom/interfaces/element.h>
 
@@ -11,26 +10,21 @@ PixelDrainHost::PixelDrainHost(const std::string &url) : FileHost(url)
     SetReferer(UrlOrigin(url));
 }
 
+bool PixelDrainHost::MatchesUrl(const std::string &url)
+{
+    static const std::string prefix = "https://pixeldrain.com/u/";
+    return url.size() > prefix.size() && url.compare(0, prefix.size(), prefix) == 0;
+}
+
 bool PixelDrainHost::IsValidUrl()
 {
-    std::regex re(PIXELDRAIN_REGEX);
-
-    if (std::regex_match(url, re))
-        return true;
-    return false;
+    return MatchesUrl(url);
 }
 
 std::string PixelDrainHost::GetDownloadUrl()
 {
-    std::regex re(PIXELDRAIN_REGEX);
-    std::smatch matches;
-
-    if(std::regex_search(url, matches, re))
-    {
-        if (matches.size() > 1)
-        {
-            return std::string("https://pixeldrain.com/api/file/") + matches[1].str() + "?download=";
-        }
-    }
-    return "";
+    static const std::string prefix = "https://pixeldrain.com/u/";
+    if (!MatchesUrl(url))
+        return "";
+    return "https://pixeldrain.com/api/file/" + url.substr(prefix.size()) + "?download=";
 }

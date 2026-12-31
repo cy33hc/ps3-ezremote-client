@@ -76,9 +76,6 @@
 #define POOL_MAX_PER_SITE POOL_MAX_CHECKED_OUT
 #define MAX_PARALLEL_DOWNLOAD_THREADS 6
 
-#define CONFIG_FAVORITE_URLS "favorite_urls"
-#define MAX_FAVORITE_URLS 30
-
 #define HTTP_SERVER_APACHE "Apache"
 #define HTTP_SERVER_MS_IIS "Microsoft IIS"
 #define HTTP_SERVER_NGINX "Nginx"
@@ -125,7 +122,6 @@ extern std::vector<std::string> http_servers;
 extern std::set<std::string> text_file_extensions;
 extern std::set<std::string> image_file_extensions;
 extern std::map<std::string, RemoteSettings> site_settings;
-extern char favorite_urls[MAX_FAVORITE_URLS][512];
 extern char local_directory[255];
 extern char remote_directory[255];
 extern char app_ver[6];
@@ -159,7 +155,6 @@ namespace CONFIG
     void SaveSiteConfig(const std::string &site);
     void SaveLastSite(const std::string &site);
     void SaveWebSite(const std::string &site);
-    void SaveFavoriteUrl(int index, char *url);
     void SetClientType(RemoteSettings *settings);
 
     // Web UI password stored encrypted in [HttpServer]; the HTTP server owns the runtime copy.

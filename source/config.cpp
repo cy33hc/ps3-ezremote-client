@@ -42,7 +42,6 @@ bool show_activity_dialog = true;
 char temp_folder[256];
 char alldebrid_api_key[64];
 char realdebrid_api_key[64];
-char favorite_urls[MAX_FAVORITE_URLS][512];
 std::map<std::string, PS3Account> ps3_accounts;
 PS3Account *selected_ps3account;
 
@@ -375,14 +374,6 @@ namespace CONFIG
             sprintf(web_last_site, "%s", last_site);
         WriteString(CONFIG_GLOBAL, CONFIG_WEB_LAST_SITE, web_last_site);
 
-        for (int i = 0; i < MAX_FAVORITE_URLS; i++)
-        {
-            char index[12];
-            snprintf(index, sizeof(index), "%d", i);
-            snprintf(favorite_urls[i], sizeof(favorite_urls[i]), "%s", ReadString(CONFIG_FAVORITE_URLS, index, ""));
-            WriteString(CONFIG_FAVORITE_URLS, index, favorite_urls[i]);
-        }
-
         WriteIniFile(CONFIG_INI_FILE);
         CloseIniFile();
     }
@@ -530,18 +521,4 @@ namespace CONFIG
         pthread_mutex_unlock(&g_config_mutex);
     }
 
-    void SaveFavoriteUrl(int index, char *url)
-    {
-        if (index < 0 || index >= MAX_FAVORITE_URLS)
-            return;
-
-        pthread_mutex_lock(&g_config_mutex);
-        OpenIniFile(CONFIG_INI_FILE);
-        char idx[12];
-        snprintf(idx, sizeof(idx), "%d", index);
-        WriteString(CONFIG_FAVORITE_URLS, idx, url);
-        WriteIniFile(CONFIG_INI_FILE);
-        CloseIniFile();
-        pthread_mutex_unlock(&g_config_mutex);
-    }
 }

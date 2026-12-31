@@ -2546,23 +2546,33 @@ const URL_OPTIONS_KEY = "ezremote.urlOptions";
 
 type DebridChoice = "none" | "alldebrid" | "realdebrid";
 
-function loadUrlOptions(): { debrid: DebridChoice } {
+function loadUrlOptions(): { debrid: DebridChoice; maxRetries: string; numThreads: string } {
+  const fallback = { debrid: "none" as DebridChoice, maxRetries: "", numThreads: "2" };
   try {
     const raw = window.localStorage.getItem(URL_OPTIONS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<{
         alldebrid: boolean;
         realdebrid: boolean;
+        maxRetries: string;
+        numThreads: string;
       }>;
       const debrid: DebridChoice =
         parsed.alldebrid === true ? "alldebrid" : parsed.realdebrid === true ? "realdebrid" : "none";
-      return { debrid };
+      const maxRetries =
+        typeof parsed.maxRetries === "string" ? parsed.maxRetries : fallback.maxRetries;
+      // Threads must stay a usable numeric string; anything else falls back.
+      const numThreads =
+        typeof parsed.numThreads === "string" && parsed.numThreads !== ""
+          ? parsed.numThreads
+          : fallback.numThreads;
+      return { debrid, maxRetries, numThreads };
     }
   } catch {
     // Ignore unreadable or malformed values.
   }
 
-  return { debrid: "none" };
+  return fallback;
 }
 
 function UrlDialog({
@@ -2581,9 +2591,10 @@ function UrlDialog({
   // Only one file host can be used at a time; "none" keeps it a plain link.
   const [debrid, setDebrid] = useState<DebridChoice>(() => loadUrlOptions().debrid);
   // Download-only transfer settings; empty max retries means "use the
-  // server's default". Threads defaults to 2 and is capped at 6.
-  const [maxRetries, setMaxRetries] = useState("");
-  const [numThreads, setNumThreads] = useState("2");
+  // server's default". Threads defaults to 2 and is capped at 6. All three
+  // persist across dialog opens via ezremote.urlOptions.
+  const [maxRetries, setMaxRetries] = useState(() => loadUrlOptions().maxRetries);
+  const [numThreads, setNumThreads] = useState(() => loadUrlOptions().numThreads);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -2599,12 +2610,14 @@ function UrlDialog({
         JSON.stringify({
           alldebrid: debrid === "alldebrid",
           realdebrid: debrid === "realdebrid",
+          maxRetries,
+          numThreads,
         }),
       );
     } catch {
       // Storage can be unavailable in private modes.
     }
-  }, [debrid]);
+  }, [debrid, maxRetries, numThreads]);
 
   const canSubmit = Boolean(url.trim()) && Boolean(fileName.trim());
 

@@ -161,6 +161,135 @@ namespace
         std::vector<std::string> items;
     };
 
+    // ---------- web UI auth (web password) ----------
+    // Password stored encrypted; sessions are in-memory tokens cleared on any password change.
+    std::string g_web_password;
+    std::set<std::string> g_web_sessions;
+    pthread_mutex_t g_auth_mutex = PTHREAD_MUTEX_INITIALIZER;
+    bool g_web_password_loaded = false;
+
+    const char kSessionCookieName[] = "ezremote_session";
+    // The cookie outlives browser restarts, but the token it carries is
+    // meaningless once the server restarts, so 30 days is plenty.
+    const int kSessionCookieMaxAge = 30 * 24 * 3600;
+
+    // ---------- async local jobs ----------
+    // compress/extract/copy/move run their work on a worker thread: the MHD
+    // poll thread answers immediately with the activity id, so the webui
+    // keeps responding (list, activities, cancel) while the job runs. The
+    // activity is begun on the request thread and finished by the worker.
+    struct LocalJobItem
+    {
+        std::string src;
+        std::string dest;
+    };
+
+    struct LocalJob
+    {
+        int kind; // ACTIVITY_COPY, ACTIVITY_MOVE, ACTIVITY_COMPRESS or ACTIVITY_EXTRACT
+        uint64_t activity_id;
+
+        // copy/move: source/destination pairs, already filtered for skips,
+        // same-path targets and folder-into-itself moves on the request thread.
+        std::vector<LocalJobItem> items;
+        std::set<std::string> skip;
+        bool overwrite = false;
+
+        // compress: paths to add to the archive.
+        std::vector<std::string> sources;
+        std::string zip_path;
+
+        // extract: the archive and the folder it lands in.
+        std::string archive;
+        std::string extract_folder;
+    };
+
+    // ---------- web transfer tracker ----------
+    // Progress records for cross-pane copies; /__local__/transfer?id= is polled every 400 ms until the state leaves running.
+    struct WebTransfer
+    {
+        std::string name;
+        uint64_t loaded = 0;
+        uint64_t total = 0;
+        int state = 0; // 0 running, 1 done, 2 failed, 3 cancelled
+        std::string error;
+        // Tracker id UpdateTransfer also feeds; 0 = not tied to an activity.
+        uint64_t activity_id = 0;
+    };
+
+    pthread_mutex_t g_transfer_mutex = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::string, WebTransfer> g_transfers;
+    unsigned long g_transfer_seq = 0; // guarded by g_transfer_mutex
+
+    // Progress hook for parallel partitioned downloads: keeps the transfer
+    // (and the activity UpdateTransfer feeds) moving as the pieces land.
+    struct ParallelTransferProgress
+    {
+        std::string id;
+        uint64_t base;
+        uint64_t total;
+    };
+
+    // ---------- /__local__/ downloadMultiple worker ----------
+    // The zip phase runs on a worker thread (like LocalJobThread) so the poll
+    // thread stays free while a big selection compresses: the webui keeps
+    // answering -- activities, cancel, everything -- and cancellation actually
+    // reaches the worker. MHD only lets another thread queue a response on a
+    // suspended connection, so the handler suspends it before returning and
+    // the worker queues the streamed archive (or the cancel/error envelope)
+    // and resumes it; the daemon thread then does the actual send. The daemon
+    // runs with MHD_ALLOW_SUSPEND_RESUME for this.
+    struct DownloadZipJob
+    {
+        uint64_t activity_id;
+        struct MHD_Connection *connection; // suspended; the worker resumes it
+        std::string zip_path;
+        std::string to_filename; // the name the browser receives
+        std::vector<std::string> items;
+    };
+
+    // Activity ids of the in-flight downloadMultiple workers -- the only
+    // handlers that hold an MHD connection suspended. The stop path cancels
+    // and waits for these before MHD_stop_daemon(), which panics while any
+    // connection is suspended; cancelling is also the only abort that reaches
+    // inside a file being zipped (ZipAddFile polls Activities::Stopped() per
+    // chunk). Registered by the handler, forgotten by the worker (and by the
+    // handler when the thread cannot start).
+    pthread_mutex_t g_zip_mutex = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint64_t> g_zip_activity_ids;
+
+    // Copy job for the async local->remote copy; the worker owns its pooled client.
+    struct CopyItem
+    {
+        std::string path;
+        bool is_dir = false;
+    };
+
+    struct CopyJob
+    {
+        std::string id;
+        std::string dest;
+        std::vector<CopyItem> items;
+        std::set<std::string> skip; // destination paths the user chose to skip
+        RemoteSettings settings = {}; // snapshot; the worker owns its client
+        uint64_t total = 0;
+        bool to_remote = true; // copy_from_local vs copy_from_remote
+    };
+
+    // Worker for a resolved URL download; detached so a large file doesn't
+    // block the HTTP thread.
+    struct UrlDownloadJob
+    {
+        std::string host;
+        std::string path;
+        std::string referer;
+        std::string dest;
+        uint64_t total_size = 0;
+        bool resumable = false;
+        int retries = DEFAULT_TRANSFER_RETRIES;
+        int num_threads = 1;
+    };
+
     enum MHD_Result SendText(struct MHD_Connection *connection,
                              unsigned int status,
                              const char *body,
@@ -262,18 +391,6 @@ namespace
     {
         return Failed(connection, MHD_HTTP_BAD_REQUEST, msg);
     }
-
-    // ---------- web UI auth (web password) ----------
-    // Password stored encrypted; sessions are in-memory tokens cleared on any password change.
-    std::string g_web_password;
-    std::set<std::string> g_web_sessions;
-    pthread_mutex_t g_auth_mutex = PTHREAD_MUTEX_INITIALIZER;
-    bool g_web_password_loaded = false;
-
-    const char kSessionCookieName[] = "ezremote_session";
-    // The cookie outlives browser restarts, but the token it carries is
-    // meaningless once the server restarts, so 30 days is plenty.
-    const int kSessionCookieMaxAge = 30 * 24 * 3600;
 
     // Seeds the runtime password from config.ini, once.
     void LoadWebPassword()
@@ -634,37 +751,6 @@ namespace
             ProbeConflicts(entries[i].path, TrimSlash(dest) + "/" + entries[i].name, conflicts, depth + 1);
         }
     }
-
-    // ---------- async local jobs ----------
-    // compress/extract/copy/move run their work on a worker thread: the MHD
-    // poll thread answers immediately with the activity id, so the webui
-    // keeps responding (list, activities, cancel) while the job runs. The
-    // activity is begun on the request thread and finished by the worker.
-    struct LocalJobItem
-    {
-        std::string src;
-        std::string dest;
-    };
-
-    struct LocalJob
-    {
-        int kind; // ACTIVITY_COPY, ACTIVITY_MOVE, ACTIVITY_COMPRESS or ACTIVITY_EXTRACT
-        uint64_t activity_id;
-
-        // copy/move: source/destination pairs, already filtered for skips,
-        // same-path targets and folder-into-itself moves on the request thread.
-        std::vector<LocalJobItem> items;
-        std::set<std::string> skip;
-        bool overwrite = false;
-
-        // compress: paths to add to the archive.
-        std::vector<std::string> sources;
-        std::string zip_path;
-
-        // extract: the archive and the folder it lands in.
-        std::string archive;
-        std::string extract_folder;
-    };
 
     // Runs one job off the poll thread. The workers report through the
     // activity they own (SetCurrentId), so progress and cancel behave exactly
@@ -1177,23 +1263,6 @@ namespace
                                   "Set-Cookie", SessionCookieValue("", 0).c_str());
     }
 
-    // ---------- web transfer tracker ----------
-    // Progress records for cross-pane copies; /__local__/transfer?id= is polled every 400 ms until the state leaves running.
-    struct WebTransfer
-    {
-        std::string name;
-        uint64_t loaded = 0;
-        uint64_t total = 0;
-        int state = 0; // 0 running, 1 done, 2 failed, 3 cancelled
-        std::string error;
-        // Tracker id UpdateTransfer also feeds; 0 = not tied to an activity.
-        uint64_t activity_id = 0;
-    };
-
-    pthread_mutex_t g_transfer_mutex = PTHREAD_MUTEX_INITIALIZER;
-    std::map<std::string, WebTransfer> g_transfers;
-    unsigned long g_transfer_seq = 0; // guarded by g_transfer_mutex
-
     // Registers a running job and returns its id; finished jobs are dropped beyond 32 (newest kept).
     std::string NewTransferId()
     {
@@ -1249,15 +1318,6 @@ namespace
         }
         pthread_mutex_unlock(&g_transfer_mutex);
     }
-
-    // Progress hook for parallel partitioned downloads: keeps the transfer
-    // (and the activity UpdateTransfer feeds) moving as the pieces land.
-    struct ParallelTransferProgress
-    {
-        std::string id;
-        uint64_t base;
-        uint64_t total;
-    };
 
     void ParallelTransferProgressFn(void *arg, uint64_t landed)
     {
@@ -1822,34 +1882,6 @@ namespace
             static_cast<ItemCollector *>(cls)->items.push_back(value);
         return MHD_YES;
     }
-
-    // ---------- /__local__/ downloadMultiple worker ----------
-    // The zip phase runs on a worker thread (like LocalJobThread) so the poll
-    // thread stays free while a big selection compresses: the webui keeps
-    // answering -- activities, cancel, everything -- and cancellation actually
-    // reaches the worker. MHD only lets another thread queue a response on a
-    // suspended connection, so the handler suspends it before returning and
-    // the worker queues the streamed archive (or the cancel/error envelope)
-    // and resumes it; the daemon thread then does the actual send. The daemon
-    // runs with MHD_ALLOW_SUSPEND_RESUME for this.
-    struct DownloadZipJob
-    {
-        uint64_t activity_id;
-        struct MHD_Connection *connection; // suspended; the worker resumes it
-        std::string zip_path;
-        std::string to_filename; // the name the browser receives
-        std::vector<std::string> items;
-    };
-
-    // Activity ids of the in-flight downloadMultiple workers -- the only
-    // handlers that hold an MHD connection suspended. The stop path cancels
-    // and waits for these before MHD_stop_daemon(), which panics while any
-    // connection is suspended; cancelling is also the only abort that reaches
-    // inside a file being zipped (ZipAddFile polls Activities::Stopped() per
-    // chunk). Registered by the handler, forgotten by the worker (and by the
-    // handler when the thread cannot start).
-    pthread_mutex_t g_zip_mutex = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint64_t> g_zip_activity_ids;
 
     void ZipActivityForget(uint64_t activity_id)
     {
@@ -3395,24 +3427,6 @@ namespace
         return Success(connection);
     }
 
-    // Copy job for the async local->remote copy; the worker owns its pooled client.
-    struct CopyItem
-    {
-        std::string path;
-        bool is_dir = false;
-    };
-
-    struct CopyJob
-    {
-        std::string id;
-        std::string dest;
-        std::vector<CopyItem> items;
-        std::set<std::string> skip; // destination paths the user chose to skip
-        RemoteSettings settings = {}; // snapshot; the worker owns its client
-        uint64_t total = 0;
-        bool to_remote = true; // copy_from_local vs copy_from_remote
-    };
-
     // Accepts plain path strings or {path, is_dir} objects (PS4 shape).
     void ParseCopyItems(json_object *items, std::vector<CopyItem> *out)
     {
@@ -3950,20 +3964,6 @@ namespace
         *path = url.substr(root_pos);
         return true;
     }
-
-    // Worker for a resolved URL download; detached so a large file doesn't
-    // block the HTTP thread.
-    struct UrlDownloadJob
-    {
-        std::string host;
-        std::string path;
-        std::string referer;
-        std::string dest;
-        uint64_t total_size = 0;
-        bool resumable = false;
-        int retries = DEFAULT_TRANSFER_RETRIES;
-        int num_threads = 1;
-    };
 
     void *UrlDownloadThread(void *argp)
     {

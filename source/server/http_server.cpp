@@ -836,16 +836,16 @@ namespace
             entry.path = job->archive;
             entry.isDir = false;
 
-            if (ZipUtil::Extract(entry, job->extract_folder) != 1)
+            const int ret = ZipUtil::Extract(entry, job->extract_folder);
+            // The cancel flag wins over the return value: a cancel between
+            // entries breaks the loop but still returns 1, and the files
+            // written so far are kept, not a failure.
+            if (Activities::Stopped())
+                state = ACTIVITY_CANCELLED;
+            else if (ret != 1)
             {
-                // A cancelled extraction keeps the files written so far.
-                if (Activities::Stopped())
-                    state = ACTIVITY_CANCELLED;
-                else
-                {
-                    state = ACTIVITY_FAILED;
-                    error = "Failed to extract file";
-                }
+                state = ACTIVITY_FAILED;
+                error = "Failed to extract file";
             }
         }
         else // copy/move
@@ -3092,108 +3092,52 @@ namespace
         return Success(connection);
     }
 
-    // POST /__remote__/copy — only WebDAV has server-side Copy; others fall back to the Get+Put walk.
-    enum MHD_Result HandleRemoteCopy(struct MHD_Connection *connection, json_object *body)
+    // Remote copy/move job; the worker owns the pooled client checkout, which
+    // is kept until the walk finishes.
+    struct RemoteTreeJob
     {
-        json_object *items = JsonGet(body, "items");
-        const char *dest = JsonStr(body, "dest");
-        if (items == nullptr || json_object_get_type(items) != json_type_array || dest == nullptr)
-            return BadRequest(connection, "Required items and dest parameters missing");
+        int kind; // ACTIVITY_COPY or ACTIVITY_MOVE
+        uint64_t activity_id;
+        std::vector<std::string> items; // source paths
+        std::string dest;               // destination folder
+        bool native;                    // server-side Copy/Move exists (WebDAV)
+        std::shared_ptr<RemoteClient> client;
+    };
 
-        const SiteSnapshot site = SnapshotSite(JsonStr(body, "site"));
-        std::shared_ptr<RemoteClient> held;
-        RemoteClient *client = AcquireRemoteClient(connection, site, &held);
-        if (client == nullptr)
-            return MHD_YES; // error already queued
+    // Runs a remote->remote copy/move off the poll thread: the Get+Put walk
+    // (or the native Move) blocks the whole server inline, so the request
+    // thread only starts the activity and answers with its id. The worker
+    // reports through the activity it owns (SetCurrentId), so progress and
+    // cancel behave as they do for the inline handlers.
+    void *RemoteTreeJobThread(void *argp)
+    {
+        RemoteTreeJob *job = static_cast<RemoteTreeJob *>(argp);
+        Activities::SetCurrentId(job->activity_id);
 
-        const bool native = (client->SupportedActions() & REMOTE_ACTION_COPY) != 0;
-
-        Activities::Guard activity(ACTIVITY_COPY, STR_COPYING, ACTIVITY_WEB, ACTIVITY_REMOTE);
-
+        RemoteClient *client = job->client.get();
+        const bool is_move = job->kind == ACTIVITY_MOVE;
         std::string failed_items;
         size_t failed_count = 0;
-        const size_t len = json_object_array_length(items);
-        for (size_t i = 0; i < len; i++)
+
+        for (size_t i = 0; i < job->items.size(); i++)
         {
             if (Activities::Stopped())
                 break;
 
-            const char *item = json_object_get_string(json_object_array_get_idx(items, i));
-            if (item == nullptr)
-                continue;
-            Activities::Item(activity.id, item);
+            Activities::Item(job->activity_id, job->items[i]);
 
-            const std::string source(item);
-            const std::string target = RemoteTargetPath(dest, source);
+            const std::string &source = job->items[i];
+            const std::string target = RemoteTargetPath(job->dest, source);
 
             bool ok;
-            if (native)
-                ok = client->Copy(source, target) != 0;
-            else
-                ok = Actions::CopyRemoteTree(client, source, target, RemoteProbeIsDir(client, source));
-
-            if (!ok && !Activities::Stopped())
-            {
-                failed_items += source + ",";
-                failed_count++;
-            }
-        }
-
-        // A cancelled copy is not a failure.
-        if (!failed_items.empty() && !Activities::Stopped())
-        {
-            if (failed_count < len)
-                activity.partial("Failed to copy: " + failed_items);
-            else
-                activity.fail("Failed to copy: " + failed_items);
-            return Failed(connection, MHD_HTTP_OK, "Failed to copy: " + failed_items);
-        }
-        return Success(connection);
-    }
-
-    // POST /__remote__/move — {site?,items:[paths],dest}. Native Move where
-    // supported (WebDAV); otherwise the tree is copied and the source deleted.
-    enum MHD_Result HandleRemoteMove(struct MHD_Connection *connection, json_object *body)
-    {
-        json_object *items = JsonGet(body, "items");
-        const char *dest = JsonStr(body, "dest");
-        if (items == nullptr || json_object_get_type(items) != json_type_array || dest == nullptr)
-            return BadRequest(connection, "Required items and dest parameters missing");
-
-        const SiteSnapshot site = SnapshotSite(JsonStr(body, "site"));
-        std::shared_ptr<RemoteClient> held;
-        RemoteClient *client = AcquireRemoteClient(connection, site, &held);
-        if (client == nullptr)
-            return MHD_YES; // error already queued
-
-        const bool native = (client->SupportedActions() & REMOTE_ACTION_COPY) != 0;
-
-        Activities::Guard activity(ACTIVITY_MOVE, STR_MOVING, ACTIVITY_WEB, ACTIVITY_REMOTE);
-
-        std::string failed_items;
-        size_t failed_count = 0;
-        const size_t len = json_object_array_length(items);
-        for (size_t i = 0; i < len; i++)
-        {
-            if (Activities::Stopped())
-                break;
-
-            const char *item = json_object_get_string(json_object_array_get_idx(items, i));
-            if (item == nullptr)
-                continue;
-            Activities::Item(activity.id, item);
-
-            const std::string source(item);
-            const std::string target = RemoteTargetPath(dest, source);
-
-            bool ok;
-            if (native)
-                ok = client->Move(source, target) != 0;
+            if (job->native)
+                ok = is_move ? client->Move(source, target) != 0
+                             : client->Copy(source, target) != 0;
             else
             {
                 const bool is_dir = RemoteProbeIsDir(client, source);
                 ok = Actions::CopyRemoteTree(client, source, target, is_dir);
-                if (ok)
+                if (ok && is_move)
                     ok = is_dir ? Actions::DeleteRemoteTree(client, source)
                                 : client->Delete(source) != 0;
             }
@@ -3205,21 +3149,139 @@ namespace
             }
         }
 
-        // A cancelled move is not a failure.
-        if (!failed_items.empty() && !Activities::Stopped())
+        // A cancelled copy/move is not a failure; a partial result keeps the
+        // succeeded items out of the error list.
+        int state = ACTIVITY_DONE;
+        std::string error;
+        if (Activities::Stopped())
+            state = ACTIVITY_CANCELLED;
+        else if (!failed_items.empty())
         {
-            if (failed_count < len)
-                activity.partial("Failed to move: " + failed_items);
-            else
-                activity.fail("Failed to move: " + failed_items);
-            return Failed(connection, MHD_HTTP_OK, "Failed to move: " + failed_items);
+            error = std::string("Failed to ") + (is_move ? "move: " : "copy: ") + failed_items;
+            state = failed_count < job->items.size() ? ACTIVITY_PARTIAL : ACTIVITY_FAILED;
         }
-        return Success(connection);
+
+        Activities::Finish(job->activity_id, state, error);
+        delete job;
+        return nullptr;
+    }
+
+    // Shared body of /__remote__/copy and /__remote__/move: the walk runs on a
+    // worker thread; the response carries the activity id to follow.
+    enum MHD_Result HandleRemoteTree(struct MHD_Connection *connection, json_object *body,
+                                     int kind, int label_id)
+    {
+        json_object *items = JsonGet(body, "items");
+        const char *dest = JsonStr(body, "dest");
+        if (items == nullptr || json_object_get_type(items) != json_type_array || dest == nullptr)
+            return BadRequest(connection, "Required items and dest parameters missing");
+
+        const SiteSnapshot site = SnapshotSite(JsonStr(body, "site"));
+        std::shared_ptr<RemoteClient> held;
+        RemoteClient *client = AcquireRemoteClient(connection, site, &held);
+        if (client == nullptr)
+            return MHD_YES; // error already queued
+
+        // Capability mask only (no I/O), so the probe stays on the request thread.
+        const bool native = (client->SupportedActions() & REMOTE_ACTION_COPY) != 0;
+
+        RemoteTreeJob *job = new RemoteTreeJob();
+        job->kind = kind;
+        job->dest = dest;
+        job->native = native;
+        job->client = held; // the worker holds the checkout until the job ends
+
+        const size_t len = json_object_array_length(items);
+        for (size_t i = 0; i < len; i++)
+        {
+            const char *item = json_object_get_string(json_object_array_get_idx(items, i));
+            if (item != nullptr)
+                job->items.push_back(item);
+        }
+
+        if (job->items.empty())
+        {
+            // Nothing to walk; no activity is left behind.
+            delete job;
+            return Success(connection);
+        }
+
+        job->activity_id = Activities::Begin(kind, label_id, ACTIVITY_WEB, ACTIVITY_REMOTE);
+        Activities::Item(job->activity_id, job->items[0]);
+
+        const uint64_t id = job->activity_id;
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, RemoteTreeJobThread, job) != 0)
+        {
+            Activities::Finish(id, ACTIVITY_FAILED, "Could not start the job");
+            delete job;
+            return Failed(connection, MHD_HTTP_OK, "Could not start the job");
+        }
+        pthread_detach(tid);
+
+        return SuccessStarted(connection, id);
+    }
+
+    // POST /__remote__/copy — async remote->remote copy; only WebDAV has
+    // server-side Copy, others fall back to the Get+Put walk.
+    enum MHD_Result HandleRemoteCopy(struct MHD_Connection *connection, json_object *body)
+    {
+        return HandleRemoteTree(connection, body, ACTIVITY_COPY, STR_COPYING);
+    }
+
+    // POST /__remote__/move — async remote->remote move; native Move where
+    // supported (WebDAV), otherwise the tree is copied and the source deleted.
+    enum MHD_Result HandleRemoteMove(struct MHD_Connection *connection, json_object *body)
+    {
+        return HandleRemoteTree(connection, body, ACTIVITY_MOVE, STR_MOVING);
     }
 
     // ---------- /__remote__/ R2: archives & package view ----------
 
-    // POST /__remote__/extract — extracts a remote archive to a local folder (web-origin activity, cancellable).
+    // Remote extract job; the worker owns the pooled client checkout, which is
+    // kept until the extraction finishes (or fails).
+    struct RemoteExtractJob
+    {
+        uint64_t activity_id;
+        std::string item;           // remote archive path
+        std::string extract_folder; // local folder the contents land in
+        std::shared_ptr<RemoteClient> client;
+    };
+
+    // Runs a remote extraction off the poll thread: the archive streams over
+    // the site connection while it unzips, which would freeze the whole server
+    // inline. The worker reports through the activity it owns (SetCurrentId),
+    // so progress and cancel behave as they do for the inline handlers.
+    void *RemoteExtractJobThread(void *argp)
+    {
+        RemoteExtractJob *job = static_cast<RemoteExtractJob *>(argp);
+        Activities::SetCurrentId(job->activity_id);
+
+        DirEntry entry;
+        entry.path = job->item;
+        entry.isDir = false;
+
+        int state = ACTIVITY_DONE;
+        std::string error;
+        const int ret = ZipUtil::Extract(entry, job->extract_folder, job->client.get());
+        // A cancelled extraction keeps the files written so far. The cancel
+        // flag wins over the return value: a cancel between entries breaks
+        // the loop but still returns 1.
+        if (Activities::Stopped())
+            state = ACTIVITY_CANCELLED;
+        else if (ret != 1)
+        {
+            state = ACTIVITY_FAILED;
+            error = "Failed to extract file";
+        }
+
+        Activities::Finish(job->activity_id, state, error);
+        delete job;
+        return nullptr;
+    }
+
+    // POST /__remote__/extract — extracts a remote archive to a local folder on
+    // a worker thread; the response carries the activity id to follow.
     enum MHD_Result HandleRemoteExtract(struct MHD_Connection *connection, json_object *body)
     {
         const char *item = JsonStr(body, "item");
@@ -3234,28 +3296,27 @@ namespace
         if (client == nullptr)
             return MHD_YES; // error already queued
 
-        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB, ACTIVITY_REMOTE);
-
         const std::string extract_folder = std::string(destination) + "/" + folder_name;
-        Activities::Item(activity.id, extract_folder);
         FS::MkDirs(extract_folder);
 
-        DirEntry entry;
-        entry.path = item;
-        entry.isDir = false;
+        RemoteExtractJob *job = new RemoteExtractJob();
+        job->activity_id = Activities::Begin(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB, ACTIVITY_REMOTE);
+        Activities::Item(job->activity_id, extract_folder);
+        job->item = item;
+        job->extract_folder = extract_folder;
+        job->client = held; // the worker holds the checkout until the job ends
 
-        if (ZipUtil::Extract(entry, extract_folder, client) != 1)
+        const uint64_t id = job->activity_id;
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, RemoteExtractJobThread, job) != 0)
         {
-            // A cancelled extraction keeps the files written so far.
-            if (Activities::Stopped())
-            {
-                Activities::Finish(activity.id, ACTIVITY_CANCELLED);
-                return Success(connection);
-            }
-            activity.fail("Failed to extract file");
-            return Failed(connection, MHD_HTTP_OK, "Failed to extract file");
+            Activities::Finish(id, ACTIVITY_FAILED, "Could not start extract");
+            delete job;
+            return Failed(connection, MHD_HTTP_OK, "Could not start extract");
         }
-        return Success(connection);
+        pthread_detach(tid);
+
+        return SuccessStarted(connection, id);
     }
 
     // POST /__remote__/pkg_info — same staging slot as the local endpoint; response top-level; runs as an activity.

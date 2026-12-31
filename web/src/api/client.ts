@@ -132,9 +132,10 @@ export async function extract(item: string, destination: string, folderName: str
   return data.result?.id ?? 0;
 }
 
-/** Extracts an archive that lives on the remote server into a local folder. */
-export async function extractRemote(site: string, item: string, destination: string, folderName: string): Promise<void> {
-  await request("/__remote__/extract", { site, item, destination, folderName });
+/** Extracts an archive that lives on the remote server into a local folder; resolves with the activity id to follow. Cancel/fail states show up on that activity. */
+export async function extractRemote(site: string, item: string, destination: string, folderName: string): Promise<number> {
+  const data = await request<{ result?: { id?: number } }>("/__remote__/extract", { site, item, destination, folderName });
+  return data.result?.id ?? 0;
 }
 
 export async function chmod(path: string, rights: string): Promise<void> {
@@ -423,12 +424,16 @@ export async function activities(): Promise<Activity[]> {
   return Array.isArray(data) ? data : [];
 }
 
-export async function remoteCopy(site: string, items: string[], dest: string): Promise<void> {
-  await request("/__remote__/copy", { site, items, dest });
+/** Starts a console-side remote->remote copy; resolves with the activity id to follow. Cancel/fail states show up on that activity. */
+export async function remoteCopy(site: string, items: string[], dest: string): Promise<number> {
+  const data = await request<{ result?: { id?: number } }>("/__remote__/copy", { site, items, dest });
+  return data.result?.id ?? 0;
 }
 
-export async function remoteMove(site: string, items: string[], dest: string): Promise<void> {
-  await request("/__remote__/move", { site, items, dest });
+/** Starts a console-side remote->remote move; resolves with the activity id to follow. Cancel/fail states show up on that activity. */
+export async function remoteMove(site: string, items: string[], dest: string): Promise<number> {
+  const data = await request<{ result?: { id?: number } }>("/__remote__/move", { site, items, dest });
+  return data.result?.id ?? 0;
 }
 
 export async function remoteNewFile(site: string, path: string): Promise<void> {

@@ -293,6 +293,16 @@ namespace ZipUtil
         /* loop over file contents and write to fd */
         for (int n = 0;; n++)
         {
+            // Cancellation reaches inside a file: stop writing here; the
+            // main loop's Stopped() check then ends the extraction (no
+            // further header is parsed) and the worker records it as
+            // cancelled. The partial file is kept.
+            if (Activities::Stopped())
+            {
+                free(buffer);
+                return 1;
+            }
+
             len = archive_read_data(a, buffer, ARCHIVE_TRANSFER_SIZE);
 
             if (len == 0)
@@ -440,6 +450,13 @@ namespace ZipUtil
 
         data = (RemoteArchiveData *)client_data;
         *buff = data->buf;
+
+        // Cancellation must reach inside a file: without this check the range
+        // reads run until the whole entry lands, so a cancel only shows up
+        // between entries. Failing the read aborts the archive within one
+        // chunk; the caller turns that into a cancelled activity.
+        if (Activities::Stopped())
+            return -1;
 
         to_read = data->size - data->offset;
         if (to_read == 0)

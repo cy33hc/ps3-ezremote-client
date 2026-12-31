@@ -977,10 +977,21 @@ export default function App() {
     if (!remoteClipboard || !serverInfo) return;
     const { mode, items } = remoteClipboard;
     void runRemote(mode === "copy" ? "Copying…" : "Moving…", async () => {
-      if (mode === "copy") await api.remoteCopy(serverInfo.active, items, remotePath);
-      else await api.remoteMove(serverInfo.active, items, remotePath);
+      const id = mode === "copy"
+        ? await api.remoteCopy(serverInfo.active, items, remotePath)
+        : await api.remoteMove(serverInfo.active, items, remotePath);
+      // The paste is committed once the job starts; follow it for the toast.
       setRemoteClipboard(null);
-      notify("Pasted", "success");
+      const state = await followActivity(id);
+      if (state === 3) {
+        notify("Cancelled", "info");
+      } else if (state === 4) {
+        notify("Some items failed to paste", "error");
+      } else if (state === 2) {
+        notify("Failed to paste", "error");
+      } else {
+        notify("Pasted", "success");
+      }
     });
   };
 
@@ -1260,8 +1271,15 @@ export default function App() {
         const folder = value.trim();
         if (!folder) return;
         void run("Extracting…", async () => {
-          await api.extractRemote(serverInfo.active, joinPath(remotePath, entry.name), path, folder);
-          notify(tp("Extracted to {folder}", { folder }), "success");
+          const id = await api.extractRemote(serverInfo.active, joinPath(remotePath, entry.name), path, folder);
+          const state = await followActivity(id);
+          if (state === 3) {
+            notify("Cancelled", "info");
+          } else if (state === 2) {
+            notify("Failed to extract", "error");
+          } else {
+            notify(tp("Extracted to {folder}", { folder }), "success");
+          }
         });
       },
     });

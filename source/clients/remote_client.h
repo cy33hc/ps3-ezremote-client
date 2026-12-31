@@ -29,13 +29,11 @@ enum RemoteActions
 enum ClientType
 {
     CLIENT_TYPE_FTP,
-    CLIENT_TYPE_SFTP,
     CLIENT_TYPE_SMB,
     CLIENT_TYPE_WEBDAV,
-    CLIENT_TYPE_HTTP_SERVER,
-    CLIENT_TYPE_GOOGLE,
     CLIENT_TYPE_NFS,
-    CLINET_TYPE_UNKNOWN
+    CLIENT_TYPE_HTTP_SERVER,
+    CLIENT_TYPE_UNKNOWN
 };
 
 // Streaming range delivery: cb receives each received block and returns the

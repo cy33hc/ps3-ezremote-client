@@ -373,8 +373,6 @@ namespace Windows
         int width = 250;
         if (remote_settings->type == CLIENT_TYPE_HTTP_SERVER)
             width = 200;
-        else if (remote_settings->type == CLIENT_TYPE_GOOGLE)
-            width = 300;
         else if (remote_settings->type == CLIENT_TYPE_NFS)
             width = 400;
         pos = ImGui::GetCursorPos();
@@ -433,7 +431,7 @@ namespace Windows
             ImGui::SameLine();
         }
         
-        if (remote_settings->type != CLIENT_TYPE_NFS && remote_settings->type != CLIENT_TYPE_GOOGLE)
+        if (remote_settings->type != CLIENT_TYPE_NFS)
         {
             //ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 5);
             ImGui::TextColored(colors[ImGuiCol_ButtonHovered], "%s:", lang_strings[STR_PASSWORD]);

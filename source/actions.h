@@ -121,6 +121,11 @@ namespace Actions
     int DownloadFileResumable(RemoteClient *client, const char *src, const char *dest, uint64_t total_size, int retries);
     int DownloadFileParallel(const RemoteSettings *settings, RemoteClient *client, const char *src, const char *dest,
                              uint64_t total_size, ParallelProgressFn progress_fn, void *progress_arg);
+    // Partitioned download of a resolved plain URL; each worker opens its own
+    // connection to `host` with `referer`.
+    int DownloadFileParallelUrl(const char *host, const char *referer, const char *src, const char *dest,
+                                uint64_t total_size, int num_threads, int retries,
+                                ParallelProgressFn progress_fn, void *progress_arg);
     void Connect();
     void Disconnect();
     void SelectAllLocalFiles();

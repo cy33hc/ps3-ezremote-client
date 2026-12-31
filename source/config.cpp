@@ -166,17 +166,9 @@ namespace CONFIG
         {
             setting->type = CLIENT_TYPE_FTP;
         }
-        else if (strncmp(setting->server, "sftp://", 7) == 0)
-        {
-            setting->type = CLIENT_TYPE_SFTP;
-        }
         else if (strncmp(setting->server, "webdav://", 9) == 0 || strncmp(setting->server, "webdavs://", 10) == 0)
         {
             setting->type = CLIENT_TYPE_WEBDAV;
-        }
-        else if (strncmp(setting->server, "https://drive.google.com", 24) == 0)
-        {
-            setting->type = CLIENT_TYPE_GOOGLE;
         }
         else if (strncmp(setting->server, "http://", 7) == 0 || strncmp(setting->server, "https://", 8) == 0)
         {
@@ -188,7 +180,7 @@ namespace CONFIG
         }
         else
         {
-            setting->type = CLINET_TYPE_UNKNOWN;
+            setting->type = CLIENT_TYPE_UNKNOWN;
         }
     }
 

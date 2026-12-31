@@ -424,6 +424,20 @@ export default function App() {
     [loadRemote, notify, remotePath],
   );
 
+  // Waits for an activity started by a local job (compress/extract/copy/move)
+  // to leave the running state. Resolves with its final state, or -1 when the
+  // entry was cleared from the list meanwhile.
+  const followActivity = useCallback(async (id: number): Promise<number> => {
+    if (!id) return -1;
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const list = await api.activities();
+      const found = list.find((item) => item.id === id);
+      if (!found) return -1;
+      if (found.state !== 0) return found.state;
+    }
+  }, []);
+
   /* ---------- local actions ---------- */
 
   const newFolder = () =>
@@ -532,9 +546,12 @@ export default function App() {
         const folder = value.trim();
         if (!folder) return;
         void run("Extracting…", async () => {
-          const cancelled = await api.extract(joinPath(path, entry.name), path, folder);
-          if (cancelled) {
+          const id = await api.extract(joinPath(path, entry.name), path, folder);
+          const state = await followActivity(id);
+          if (state === 3) {
             notify("Cancelled", "info");
+          } else if (state === 2) {
+            notify("Failed to extract", "error");
           } else {
             notify(tp("Extracted to {folder}", { folder }), "success");
           }
@@ -626,9 +643,12 @@ export default function App() {
             return;
           }
           void run("Compressing…", async () => {
-            const cancelled = await api.compress(localSelected.map((entry) => joinPath(path, entry.name)), dir, file);
-            if (cancelled) {
+            const id = await api.compress(localSelected.map((entry) => joinPath(path, entry.name)), dir, file);
+            const state = await followActivity(id);
+            if (state === 3) {
               notify("Cancelled", "info");
+            } else if (state === 2) {
+              notify("Failed to compress", "error");
             } else {
               notify(tp("Created {name}", { name: file }), "success");
             }
@@ -693,6 +713,7 @@ export default function App() {
     }
 
     let conflicted = false;
+    const startedIds: number[] = [];
     void run(mode === "copy" ? "Copying…" : "Moving…", async () => {
       if (mode === "copy" && sameDirectory) {
         // Copying beside the originals always collides; mimic Explorer and
@@ -704,21 +725,22 @@ export default function App() {
           taken.add(name.toLowerCase());
           const target = uniqueCopyName(name, taken);
           taken.add(target.toLowerCase());
-          await api.copy([source], path, { singleFilename: target });
+          const { id } = await api.copy([source], path, { singleFilename: target });
+          if (id) startedIds.push(id);
         }
       } else if (mode === "copy") {
         // Ask per file, then copy once with the skipped ones left out.
-        const conflicts = await api.copy(items, path, { probe: true });
+        const probe = await api.copy(items, path, { probe: true });
         const skipped: string[] = [];
         let always = false;
 
-        if (conflicts.length > 0) {
+        if (probe.conflicts.length > 0) {
           conflicted = true;
-          for (let index = 0; index < conflicts.length && !always; index += 1) {
-            const conflict = conflicts[index];
+          for (let index = 0; index < probe.conflicts.length && !always; index += 1) {
+            const conflict = probe.conflicts[index];
             const choice = await new Promise<"skip" | "overwrite" | "always">((resolve) => {
               localAnswer.current = resolve;
-              setLocalAsk({ name: conflict.dest, index, total: conflicts.length });
+              setLocalAsk({ name: conflict.dest, index, total: probe.conflicts.length });
             });
             // "always" keeps the rest of this transfer, not the next one.
             if (choice === "always") always = true;
@@ -726,29 +748,36 @@ export default function App() {
           }
         }
 
-        await api.copy(items, path, { overwrite: true, skip: skipped });
+        const { id } = await api.copy(items, path, { overwrite: true, skip: skipped });
+        if (id) startedIds.push(id);
       } else {
         // Cut follows the same per-file questions as copy.
-        const conflicts = await api.move(items, path, { probe: true });
+        const probe = await api.move(items, path, { probe: true });
         const skipped: string[] = [];
         let always = false;
 
-        if (conflicts.length > 0) {
+        if (probe.conflicts.length > 0) {
           conflicted = true;
-          for (let index = 0; index < conflicts.length && !always; index += 1) {
-            const conflict = conflicts[index];
+          for (let index = 0; index < probe.conflicts.length && !always; index += 1) {
+            const conflict = probe.conflicts[index];
             const choice = await new Promise<"skip" | "overwrite" | "always">((resolve) => {
               localAnswer.current = resolve;
-              setLocalAsk({ name: conflict.dest, index, total: conflicts.length });
+              setLocalAsk({ name: conflict.dest, index, total: probe.conflicts.length });
             });
             if (choice === "always") always = true;
             else if (choice === "skip") skipped.push(conflict.src);
           }
         }
 
-        await api.move(items, path, { overwrite: true, skip: skipped });
+        const { id } = await api.move(items, path, { overwrite: true, skip: skipped });
+        if (id) startedIds.push(id);
       }
+
+      // The paste is committed once the jobs start; follow them for the toast.
       setClipboard(null);
+      if (startedIds.length > 0)
+        await Promise.all(startedIds.map((id) => followActivity(id)));
+
       if (!conflicted)
         notify(tp(items.length > 1 ? "Pasted {n} items" : "Pasted {n} item", { n: items.length }), "success");
       refresh();

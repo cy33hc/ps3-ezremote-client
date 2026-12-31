@@ -103,24 +103,33 @@ export interface CopyOptions {
   skip?: string[];
 }
 
-export async function copy(items: string[], newPath: string, options: CopyOptions = {}): Promise<CopyConflict[]> {
-  const data = await request<{ conflicts?: CopyConflict[] }>("/__local__/copy", { items, newPath, ...options });
-  return Array.isArray(data.conflicts) ? data.conflicts : [];
+export interface CopyStartResult {
+  /** Activity id to follow via activities(); 0 when nothing was started (probe, or existing targets reported instead of copying). */
+  id: number;
+  /** Destinations that already exist; filled for probe and for a non-overwriting copy that was not started. */
+  conflicts: CopyConflict[];
 }
 
-export async function move(items: string[], newPath: string, options: CopyOptions = {}): Promise<CopyConflict[]> {
-  const data = await request<{ conflicts?: CopyConflict[] }>("/__local__/move", { items, newPath, ...options });
-  return Array.isArray(data.conflicts) ? data.conflicts : [];
+/** Starts a local copy; resolves with the activity id (or the conflicts, when probe or no-overwrite reported them). */
+export async function copy(items: string[], newPath: string, options: CopyOptions = {}): Promise<CopyStartResult> {
+  const data = await request<{ id?: number; conflicts?: CopyConflict[] }>("/__local__/copy", { items, newPath, ...options });
+  return { id: data.id ?? 0, conflicts: Array.isArray(data.conflicts) ? data.conflicts : [] };
+}
+
+/** Starts a local move; same result shape as copy(). */
+export async function move(items: string[], newPath: string, options: CopyOptions = {}): Promise<CopyStartResult> {
+  const data = await request<{ id?: number; conflicts?: CopyConflict[] }>("/__local__/move", { items, newPath, ...options });
+  return { id: data.id ?? 0, conflicts: Array.isArray(data.conflicts) ? data.conflicts : [] };
 }
 
 export async function install(items: string[]): Promise<void> {
   await request("/__local__/install", { items });
 }
 
-/** Extracts a local archive; resolves to true when the job was cancelled (partial files stay). */
-export async function extract(item: string, destination: string, folderName: string): Promise<boolean> {
-  const data = await request<{ result?: { cancelled?: boolean } }>("/__local__/extract", { item, destination, folderName });
-  return data.result?.cancelled === true;
+/** Starts a local extraction; resolves with the activity id to follow. Cancel/fail states show up on that activity. */
+export async function extract(item: string, destination: string, folderName: string): Promise<number> {
+  const data = await request<{ result?: { id?: number } }>("/__local__/extract", { item, destination, folderName });
+  return data.result?.id ?? 0;
 }
 
 /** Extracts an archive that lives on the remote server into a local folder. */
@@ -136,10 +145,10 @@ export async function createLocalFile(path: string): Promise<void> {
   await request("/__local__/newfile", { path });
 }
 
-/** Compresses items into a zip; resolves to true when the job was cancelled (partial archive stays). */
-export async function compress(items: string[], destination: string, compressedFilename: string): Promise<boolean> {
-  const data = await request<{ result?: { cancelled?: boolean } }>("/__local__/compress", { items, destination, compressedFilename });
-  return data.result?.cancelled === true;
+/** Starts a local compression; resolves with the activity id to follow. Cancel/fail states show up on that activity. */
+export async function compress(items: string[], destination: string, compressedFilename: string): Promise<number> {
+  const data = await request<{ result?: { id?: number } }>("/__local__/compress", { items, destination, compressedFilename });
+  return data.result?.id ?? 0;
 }
 
 /** Returns the raw text content of a local file. */

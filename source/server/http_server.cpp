@@ -54,9 +54,6 @@ namespace
     pthread_t g_server_thread;
     MHD_Daemon *g_daemon = nullptr;
 
-    // Serializes /__local__/ handlers: libmicrohttpd runs them on poll threads and the FS helpers aren't thread-safe.
-    pthread_mutex_t g_request_mutex = PTHREAD_MUTEX_INITIALIZER;
-
     // Serializes site-profile and web_last_site access from HTTP threads; remote handlers snapshot their profile under it.
     pthread_mutex_t g_site_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -226,13 +223,17 @@ namespace
                         "{ \"result\": { \"success\": true, \"error\": null } }");
     }
 
-    // { "result": { "success": true, "error": null, "cancelled": true } }
-    // The job stopped on purpose (user cancel) rather than finished; the UI
-    // shows "Cancelled" instead of a success toast.
-    enum MHD_Result SuccessCancelled(struct MHD_Connection *connection)
+    // { "result": { "success": true, "error": null, "id": <activity id> } }
+    // The job runs on a worker thread (LocalJobThread); the UI follows the
+    // activity to completion via /__local__/activities.
+    enum MHD_Result SuccessStarted(struct MHD_Connection *connection, uint64_t id)
     {
-        return SendJson(connection, MHD_HTTP_OK,
-                        "{ \"result\": { \"success\": true, \"error\": null, \"cancelled\": true } }");
+        // json-c 0.11 has no json_object_new_null, so the envelope is literal.
+        char json[128];
+        snprintf(json, sizeof(json),
+                 "{ \"result\": { \"success\": true, \"error\": null, \"id\": %llu } }",
+                 (unsigned long long)id);
+        return SendJson(connection, MHD_HTTP_OK, json);
     }
 
     // { "result": { "success": false, "error": "<msg>" } }  (msg is escaped)
@@ -630,6 +631,152 @@ namespace
         }
     }
 
+    // ---------- async local jobs ----------
+    // compress/extract/copy/move run their work on a worker thread: the MHD
+    // poll thread answers immediately with the activity id, so the webui
+    // keeps responding (list, activities, cancel) while the job runs. The
+    // activity is begun on the request thread and finished by the worker.
+    struct LocalJobItem
+    {
+        std::string src;
+        std::string dest;
+    };
+
+    struct LocalJob
+    {
+        int kind; // ACTIVITY_COPY, ACTIVITY_MOVE, ACTIVITY_COMPRESS or ACTIVITY_EXTRACT
+        uint64_t activity_id;
+
+        // copy/move: source/destination pairs, already filtered for skips,
+        // same-path targets and folder-into-itself moves on the request thread.
+        std::vector<LocalJobItem> items;
+        std::set<std::string> skip;
+        bool overwrite = false;
+
+        // compress: paths to add to the archive.
+        std::vector<std::string> sources;
+        std::string zip_path;
+
+        // extract: the archive and the folder it lands in.
+        std::string archive;
+        std::string extract_folder;
+    };
+
+    // Runs one job off the poll thread. The workers report through the
+    // activity they own (SetCurrentId), so progress and cancel behave exactly
+    // as they do for the inline handlers they replace.
+    void *LocalJobThread(void *argp)
+    {
+        LocalJob *job = static_cast<LocalJob *>(argp);
+        Activities::SetCurrentId(job->activity_id);
+
+        int state = ACTIVITY_DONE;
+        std::string error;
+
+        if (job->kind == ACTIVITY_COMPRESS)
+        {
+            zip_t *zf = zip_open(job->zip_path.c_str(), ZIP_CREATE, NULL);
+            if (zf == NULL)
+            {
+                state = ACTIVITY_FAILED;
+                error = "Failed to create zip";
+            }
+            else
+            {
+                bool failed = false;
+                for (size_t i = 0; i < job->sources.size(); i++)
+                {
+                    if (Activities::Stopped())
+                        break;
+
+                    const std::string &src = job->sources[i];
+                    const size_t slash_pos = src.find_last_of('/');
+                    const int ret = ZipUtil::ZipAddPath(zf, src,
+                                                        slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
+                    if (ret <= 0)
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+                zip_close(zf);
+
+                if (Activities::Stopped())
+                    state = ACTIVITY_CANCELLED; // partial archive stays
+                else if (failed)
+                {
+                    FS::Rm(job->zip_path.c_str());
+                    state = ACTIVITY_FAILED;
+                    error = "Failed to create zip";
+                }
+            }
+        }
+        else if (job->kind == ACTIVITY_EXTRACT)
+        {
+            DirEntry entry;
+            entry.path = job->archive;
+            entry.isDir = false;
+
+            if (ZipUtil::Extract(entry, job->extract_folder) != 1)
+            {
+                // A cancelled extraction keeps the files written so far.
+                if (Activities::Stopped())
+                    state = ACTIVITY_CANCELLED;
+                else
+                {
+                    state = ACTIVITY_FAILED;
+                    error = "Failed to extract file";
+                }
+            }
+        }
+        else // copy/move
+        {
+            const bool is_move = job->kind == ACTIVITY_MOVE;
+            std::string failed_items;
+
+            for (size_t i = 0; i < job->items.size(); i++)
+            {
+                if (Activities::Stopped())
+                    break;
+
+                Activities::Item(job->activity_id, job->items[i].src);
+                const bool ok = is_move
+                                    ? MoveTree(job->items[i].src, job->items[i].dest, job->skip, job->overwrite)
+                                    : CopyTree(job->items[i].src, job->items[i].dest, job->skip, job->overwrite);
+                if (!ok)
+                    failed_items += job->items[i].src + ",";
+            }
+
+            if (Activities::Stopped())
+                state = ACTIVITY_CANCELLED;
+            else if (!failed_items.empty())
+            {
+                state = ACTIVITY_PARTIAL;
+                error = std::string("One or more file(s) failed to ") +
+                        (is_move ? "move. " : "copy. ") + failed_items;
+            }
+        }
+
+        Activities::Finish(job->activity_id, state, error);
+        delete job;
+        return nullptr;
+    }
+
+    // Hands the job to a detached worker. False when the thread could not
+    // start; the activity is finished as failed and the caller answers.
+    bool StartLocalJob(LocalJob *job)
+    {
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, LocalJobThread, job) != 0)
+        {
+            Activities::Finish(job->activity_id, ACTIVITY_FAILED, "Could not start the job");
+            delete job;
+            return false;
+        }
+        pthread_detach(tid);
+        return true;
+    }
+
     // ---------- /__local__/ endpoint handlers ----------
 
     enum MHD_Result HandleList(struct MHD_Connection *connection, json_object *body)
@@ -799,7 +946,10 @@ namespace
         return Success(connection);
     }
 
-    // Shared by /__local__/copy and /move: existing targets are reported as conflicts; probe reports without changing.
+    // Shared by /__local__/copy and /move. probe walks the trees and reports
+    // existing targets without changing anything; otherwise the copy/move runs
+    // on a worker thread (LocalJobThread) and the response carries the
+    // activity id, so the poll thread is free while the transfer runs.
     enum MHD_Result HandleCopyMove(struct MHD_Connection *connection, json_object *body, bool is_move)
     {
         json_object *items = JsonGet(body, "items");
@@ -809,11 +959,14 @@ namespace
 
         const bool overwrite = JsonBool(body, "overwrite");
         const bool probe = JsonBool(body, "probe");
+        const char *single_filename = JsonStr(body, "singleFilename");
 
-        // Web-initiated copy/move: visible in both UIs and cancellable from
-        // either; the tree walkers poll Activities::Stopped() per file.
-        Activities::Guard activity(is_move ? ACTIVITY_MOVE : ACTIVITY_COPY,
-                                   is_move ? STR_MOVING : STR_COPYING, ACTIVITY_WEB);
+        // A caller-chosen target name (e.g. "name (2)" for a same-folder copy);
+        // it lands inside newPath like every other destination.
+        if (single_filename != nullptr &&
+            (strchr(single_filename, '/') != nullptr ||
+             strcmp(single_filename, ".") == 0 || strcmp(single_filename, "..") == 0))
+            return BadRequest(connection, "Invalid singleFilename");
 
         std::set<std::string> skip;
         json_object *skip_obj = JsonGet(body, "skip");
@@ -828,8 +981,9 @@ namespace
             }
         }
 
+        // Fast stat checks run here; the transfer itself is the slow part.
         json_object *conflicts = json_object_new_array();
-        std::string failed_items;
+        std::vector<LocalJobItem> work;
 
         const size_t len = json_object_array_length(items);
         for (size_t i = 0; i < len; i++)
@@ -838,11 +992,11 @@ namespace
             if (item == nullptr)
                 continue;
 
-            Activities::Item(activity.id, item);
-
             const std::string name = BaseName(item);
             const bool is_dir = FS::IsFolder(item) == 1;
-            const std::string dest_path = TrimSlash(new_path) + "/" + name;
+            const std::string dest_path =
+                single_filename != nullptr ? TrimSlash(new_path) + "/" + single_filename
+                                           : TrimSlash(new_path) + "/" + name;
 
             // Already there: nothing to do.
             if (TrimSlash(dest_path) == TrimSlash(item))
@@ -865,33 +1019,48 @@ namespace
                 continue;
             }
 
-            const bool ok = is_move
-                                ? MoveTree(item, dest_path, skip, overwrite)
-                                : CopyTree(item, dest_path, skip, overwrite);
-            if (!ok)
-                failed_items += std::string(item) + ",";
-        }
-
-        if (Activities::Stopped())
-            Activities::Finish(activity.id, ACTIVITY_CANCELLED);
-        else if (!failed_items.empty())
-            Activities::Finish(activity.id, ACTIVITY_PARTIAL);
-        else
-            Activities::Finish(activity.id, ACTIVITY_DONE);
-
-        if (!failed_items.empty())
-        {
-            json_object_put(conflicts);
-            const std::string verb = is_move ? "move" : "copy";
-            return Failed(connection, MHD_HTTP_OK,
-                          "One or more file(s) failed to " + verb + ". " + failed_items);
+            LocalJobItem entry;
+            entry.src = item;
+            entry.dest = dest_path;
+            work.push_back(entry);
         }
 
         // Success shape (top level, not wrapped in "result"):
         //   { "success": true, "conflicts": [ ... ] }
+        // Returned for probe, and when a non-overwriting copy found targets
+        // that already exist instead of starting the job.
+        if (probe || json_object_array_length(conflicts) > 0)
+        {
+            json_object *result = json_object_new_object();
+            json_object_object_add(result, "success", json_object_new_boolean(1));
+            json_object_object_add(result, "conflicts", conflicts); // ownership transferred
+            const char *str = json_object_to_json_string(result);
+            enum MHD_Result ret = SendJson(connection, MHD_HTTP_OK, str);
+            json_object_put(result);
+            return ret;
+        }
+        json_object_put(conflicts);
+
+        // Web-initiated copy/move: visible in both UIs and cancellable from
+        // either; the tree walkers poll Activities::Stopped() per file.
+        LocalJob *job = new LocalJob();
+        job->kind = is_move ? ACTIVITY_MOVE : ACTIVITY_COPY;
+        job->activity_id = Activities::Begin(job->kind,
+                                             is_move ? STR_MOVING : STR_COPYING,
+                                             ACTIVITY_WEB, ACTIVITY_LOCAL);
+        job->items = work;
+        job->skip = skip;
+        job->overwrite = overwrite;
+
+        const uint64_t id = job->activity_id;
+        if (!StartLocalJob(job))
+            return Failed(connection, MHD_HTTP_OK,
+                          std::string("Could not start the ") + (is_move ? "move" : "copy"));
+
+        //   { "success": true, "id": <activity id> }
         json_object *result = json_object_new_object();
         json_object_object_add(result, "success", json_object_new_boolean(1));
-        json_object_object_add(result, "conflicts", conflicts); // ownership transferred
+        json_object_object_add(result, "id", json_object_new_int64((int64_t)id));
         const char *str = json_object_to_json_string(result);
         enum MHD_Result ret = SendJson(connection, MHD_HTTP_OK, str);
         json_object_put(result);
@@ -1881,7 +2050,9 @@ namespace
         return ret;
     }
 
-    // POST /__local__/compress — zips items into the destination (fallback compressed/temp folder).
+    // POST /__local__/compress — zips items into the destination (fallback
+    // compressed/temp folder) on a worker thread; the response carries the
+    // activity id to follow.
     enum MHD_Result HandleCompress(struct MHD_Connection *connection, json_object *body)
     {
         json_object *items = JsonGet(body, "items");
@@ -1911,55 +2082,31 @@ namespace
         if (FS::FileExists(zip_path.c_str()))
             FS::Rm(zip_path.c_str());
 
-        Activities::Guard activity(ACTIVITY_COMPRESS, STR_COMPRESSING, ACTIVITY_WEB);
-        Activities::Item(activity.id, zip_path);
-
-        zip_t *zf = zip_open(zip_path.c_str(), ZIP_CREATE, NULL);
-        if (zf == NULL)
-        {
-            activity.fail("Failed to create zip");
-            return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
-        }
-
+        // Copy the sources out of the request body; the worker outlives it.
+        LocalJob *job = new LocalJob();
+        job->kind = ACTIVITY_COMPRESS;
+        job->zip_path = zip_path;
         const size_t len = json_object_array_length(items);
         for (size_t i = 0; i < len; i++)
         {
-            if (Activities::Stopped())
-                break;
-
             const char *item = json_object_get_string(json_object_array_get_idx(items, i));
             if (item == nullptr)
                 continue;
-
-            const std::string src(item);
-            const size_t slash_pos = src.find_last_of('/');
-            const int ret = ZipUtil::ZipAddPath(zf, src,
-                                                slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
-            if (ret <= 0)
-            {
-                zip_close(zf);
-                // Cancelled: keep the partial archive and answer quietly.
-                if (Activities::Stopped())
-                {
-                    Activities::Finish(activity.id, ACTIVITY_CANCELLED);
-                    return SuccessCancelled(connection);
-                }
-                FS::Rm(zip_path.c_str());
-                activity.fail("Failed to create zip");
-                return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
-            }
+            job->sources.push_back(item);
         }
-        zip_close(zf);
 
-        if (Activities::Stopped())
-        {
-            Activities::Finish(activity.id, ACTIVITY_CANCELLED);
-            return SuccessCancelled(connection);
-        }
-        return Success(connection);
+        job->activity_id = Activities::Begin(ACTIVITY_COMPRESS, STR_COMPRESSING, ACTIVITY_WEB, ACTIVITY_LOCAL);
+        Activities::Item(job->activity_id, zip_path);
+
+        const uint64_t id = job->activity_id;
+        if (!StartLocalJob(job))
+            return Failed(connection, MHD_HTTP_OK, "Could not start compress");
+
+        return SuccessStarted(connection, id);
     }
 
-    // POST /__local__/extract — extracts into destination/folderName; all failures collapse into one message.
+    // POST /__local__/extract — extracts into destination/folderName on a
+    // worker thread; the response carries the activity id to follow.
     enum MHD_Result HandleExtract(struct MHD_Connection *connection, json_object *body)
     {
         const char *item = JsonStr(body, "item");
@@ -1970,28 +2117,21 @@ namespace
 
         const std::string extract_folder = std::string(destination) + "/" + folder_name;
 
-        Activities::Guard activity(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB);
-        Activities::Item(activity.id, extract_folder);
-
         FS::MkDirs(extract_folder.c_str());
 
-        DirEntry entry;
-        entry.path = item;
-        entry.isDir = false;
+        LocalJob *job = new LocalJob();
+        job->kind = ACTIVITY_EXTRACT;
+        job->archive = item;
+        job->extract_folder = extract_folder;
 
-        if (ZipUtil::Extract(entry, extract_folder) != 1)
-        {
-            // A cancelled extraction keeps the files written so far and is not
-            // reported as an error (the extract loop stops at the next entry).
-            if (Activities::Stopped())
-            {
-                Activities::Finish(activity.id, ACTIVITY_CANCELLED);
-                return SuccessCancelled(connection);
-            }
-            activity.fail("Failed to extract file");
-            return Failed(connection, MHD_HTTP_OK, "Failed to extract file");
-        }
-        return Success(connection);
+        job->activity_id = Activities::Begin(ACTIVITY_EXTRACT, STR_EXTRACTING, ACTIVITY_WEB, ACTIVITY_LOCAL);
+        Activities::Item(job->activity_id, extract_folder);
+
+        const uint64_t id = job->activity_id;
+        if (!StartLocalJob(job))
+            return Failed(connection, MHD_HTTP_OK, "Could not start extract");
+
+        return SuccessStarted(connection, id);
     }
 
     // ---------- /__local__/ chunked upload ----------
@@ -2171,11 +2311,9 @@ namespace
         }
     }
 
-    // Opens the chunk's output under the request mutex: chunk 0 recreates, later chunks truncate to their start.
+    // Opens the chunk's output: chunk 0 recreates, later chunks truncate to their start.
     static void OpenUploadFile(UploadParser *up)
     {
-        pthread_mutex_lock(&g_request_mutex);
-
         const std::string new_file = up->destination + "/" + up->filename;
 
         if (up->chunk_number == 0)
@@ -2204,8 +2342,6 @@ namespace
             if (up->fd < 0 && !up->misaligned)
                 up->open_failed = true;
         }
-
-        pthread_mutex_unlock(&g_request_mutex);
     }
 
     // Writes file-part bytes that cannot belong to a separator.
@@ -3909,10 +4045,13 @@ namespace
     }
 
     // POST: dispatch a /__local__/ or /__remote__/ endpoint once the body has
-    // been accumulated.
+    // been accumulated. The daemon runs a single MHD poll thread, so anything
+    // that can run for minutes must not block it: the long local work
+    // (compress/extract/copy/move) runs on worker threads and answers right
+    // away with an activity id (see LocalJobThread).
     enum MHD_Result HandlePost(struct MHD_Connection *connection, const char *url, json_object *body)
     {
-        // Remote handlers do network I/O that can run for minutes, so they dispatch outside the request mutex.
+        // Remote handlers do network I/O that can run for minutes.
         if (strncmp(url, "/__remote__/", 11) == 0)
         {
             enum MHD_Result ret = HandleRemotePost(connection, url, body);
@@ -3920,7 +4059,7 @@ namespace
             return ret;
         }
 
-        // Local endpoints that do network I/O (or start async jobs) also dispatch outside the request mutex.
+        // Local endpoints that do network I/O (or start async jobs).
         if (strcmp(url, "/__local__/copy_from_remote") == 0)
         {
             enum MHD_Result ret = HandleLocalCopyFromRemote(connection, body);
@@ -3935,9 +4074,7 @@ namespace
         }
 
         // The activity tracker never touches the filesystem, so cancel/clear
-        // must stay reachable while a long local handler (compress, extract,
-        // copy, move) holds the request mutex; otherwise the cancel would only
-        // be processed after the job already finished.
+        // answer immediately even while worker jobs run.
         if (strcmp(url, "/__local__/activities/cancel") == 0)
         {
             enum MHD_Result ret = HandleActivitiesCancel(connection, body);
@@ -3950,8 +4087,6 @@ namespace
             json_object_put(body);
             return ret;
         }
-
-        pthread_mutex_lock(&g_request_mutex);
 
         enum MHD_Result ret;
         if (strcmp(url, "/__local__/list") == 0)
@@ -3998,7 +4133,6 @@ namespace
         else
             ret = SendText(connection, MHD_HTTP_NOT_FOUND, "Not Found", "text/plain");
 
-        pthread_mutex_unlock(&g_request_mutex);
         json_object_put(body);
         return ret;
     }

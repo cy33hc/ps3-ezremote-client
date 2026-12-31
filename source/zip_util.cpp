@@ -61,6 +61,12 @@ namespace ZipUtil
 
     int ZipAddFile(zip_t *zf, const std::string &path, int filename_start)
     {
+        // Cancelled between files: report success so callers take their cancel
+        // paths and keep the partial archive. libzip's progress callback is
+        // void, so a single file cannot be interrupted mid-read here.
+        if (Activities::Stopped())
+            return 1;
+
         int res;
         struct zip_source *source = zip_source_file(zf, path.c_str(), 0, 0);
         if (!source)

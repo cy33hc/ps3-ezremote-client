@@ -525,8 +525,12 @@ export default function App() {
         const folder = value.trim();
         if (!folder) return;
         void run("Extracting…", async () => {
-          await api.extract(joinPath(path, entry.name), path, folder);
-          notify(tp("Extracted to {folder}", { folder }), "success");
+          const cancelled = await api.extract(joinPath(path, entry.name), path, folder);
+          if (cancelled) {
+            notify("Cancelled", "info");
+          } else {
+            notify(tp("Extracted to {folder}", { folder }), "success");
+          }
         });
       },
     });
@@ -615,8 +619,12 @@ export default function App() {
             return;
           }
           void run("Compressing…", async () => {
-            await api.compress(localSelected.map((entry) => joinPath(path, entry.name)), dir, file);
-            notify(tp("Created {name}", { name: file }), "success");
+            const cancelled = await api.compress(localSelected.map((entry) => joinPath(path, entry.name)), dir, file);
+            if (cancelled) {
+              notify("Cancelled", "info");
+            } else {
+              notify(tp("Created {name}", { name: file }), "success");
+            }
             refresh();
           });
         },

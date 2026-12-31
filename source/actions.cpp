@@ -2343,9 +2343,19 @@ namespace Actions
         std::string target = job->target;
         delete job;
 
-        struct zip *zf = zip_open(target.c_str(), ZIP_CREATE, NULL);
+        struct archive *zf = archive_write_new();
+        bool opened = false;
         if (zf != NULL)
         {
+            archive_write_set_format_zip(zf);
+            opened = archive_write_open_filename(zf, target.c_str()) >= ARCHIVE_OK;
+            if (!opened)
+                archive_write_free(zf);
+        }
+
+        if (zf != NULL && opened)
+        {
+            bool truncated = false; // cancelled inside a file: entry half-written
             for (std::vector<DirEntry>::iterator it = files.begin(); it != files.end(); ++it)
             {
                 if (Activities::Stopped())
@@ -2353,13 +2363,31 @@ namespace Actions
 
                 Activities::ItemCurrent("\"" + it->path + "\" to \"" + target + "\"");
                 int res = ZipUtil::ZipAddPath(zf, it->path, it->directory.size()+1);
+                if (res == 2)
+                {
+                    truncated = true;
+                    break;
+                }
                 if (res <= 0)
                 {
                     sprintf(status_message, "%s", lang_strings[STR_ERROR_CREATE_ZIP]);
                     sysUsleep(1000000);
                 }
             }
-            zip_close(zf);
+
+            if (Activities::Stopped())
+            {
+                // A cancel between files leaves a valid partial archive; one
+                // inside a file truncates the entry, so drop that one.
+                archive_write_free(zf);
+                if (truncated)
+                    FS::Rm(target.c_str());
+            }
+            else
+            {
+                // Finalizes the zip (central directory included).
+                archive_write_free(zf);
+            }
         }
         else
         {

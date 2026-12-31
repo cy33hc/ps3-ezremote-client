@@ -3,9 +3,7 @@
 
 #include <string.h>
 #include <stdlib.h>
-extern "C" {
-    #include <zip.h>
-}
+#include <archive.h>
 #include <clients/remote_client.h>
 #include <clients/ftpclient.h>
 #include "common.h"
@@ -44,7 +42,9 @@ struct RemoteArchiveData
 
 namespace ZipUtil
 {
-    int ZipAddPath(zip_t *zf, const std::string &path, int filename_start);
+    // Adds path to the zip archive being written. The writer checks for
+    // cancellation per chunk, so a large file can be stopped mid-read.
+    int ZipAddPath(struct archive *a, const std::string &path, int filename_start);
     int Extract(const DirEntry &file, const std::string &dir, RemoteClient *client = nullptr);
 }
 #endif

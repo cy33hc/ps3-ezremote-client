@@ -675,8 +675,17 @@ namespace
 
         if (job->kind == ACTIVITY_COMPRESS)
         {
-            zip_t *zf = zip_open(job->zip_path.c_str(), ZIP_CREATE, NULL);
-            if (zf == NULL)
+            struct archive *zf = archive_write_new();
+            bool opened = false;
+            if (zf != NULL)
+            {
+                archive_write_set_format_zip(zf);
+                opened = archive_write_open_filename(zf, job->zip_path.c_str()) >= ARCHIVE_OK;
+                if (!opened)
+                    archive_write_free(zf);
+            }
+
+            if (zf == NULL || !opened)
             {
                 state = ACTIVITY_FAILED;
                 error = "Failed to create zip";
@@ -684,30 +693,51 @@ namespace
             else
             {
                 bool failed = false;
+                bool truncated = false; // cancelled inside a file: entry half-written
                 for (size_t i = 0; i < job->sources.size(); i++)
                 {
                     if (Activities::Stopped())
                         break;
 
+                    // "Cancelled 3/5" counts.
+                    Activities::CountCurrent((uint32_t)i, (uint32_t)job->sources.size());
+
                     const std::string &src = job->sources[i];
                     const size_t slash_pos = src.find_last_of('/');
                     const int ret = ZipUtil::ZipAddPath(zf, src,
                                                         slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
+                    if (ret == 2)
+                    {
+                        truncated = true;
+                        break;
+                    }
                     if (ret <= 0)
                     {
                         failed = true;
                         break;
                     }
                 }
-                zip_close(zf);
 
                 if (Activities::Stopped())
-                    state = ACTIVITY_CANCELLED; // partial archive stays
+                {
+                    // A cancel between files leaves a valid partial archive;
+                    // one inside a file truncates the entry, so drop that one.
+                    archive_write_free(zf);
+                    if (truncated)
+                        FS::Rm(job->zip_path.c_str());
+                    state = ACTIVITY_CANCELLED;
+                }
                 else if (failed)
                 {
+                    archive_write_free(zf);
                     FS::Rm(job->zip_path.c_str());
                     state = ACTIVITY_FAILED;
                     error = "Failed to create zip";
+                }
+                else
+                {
+                    // Finalizes the zip (central directory included).
+                    archive_write_free(zf);
                 }
             }
         }
@@ -1813,8 +1843,8 @@ namespace
 
         const std::string zip_path = TrimSlash(folder) + "/" + to_filename;
 
-        // Start from a clean archive: zip_open with ZIP_CREATE keeps existing
-        // entries when the file is already there.
+        // Start from a clean archive: the writer truncates an existing file,
+        // but remove it anyway so a failed run never leaves a stale zip.
         if (FS::FileExists(zip_path.c_str()))
             FS::Rm(zip_path.c_str());
 
@@ -1822,9 +1852,17 @@ namespace
         // response is queued for streaming.
         Activities::Guard activity(ACTIVITY_DOWNLOAD, STR_DOWNLOADING, ACTIVITY_WEB);
 
-        zip_t *zf = zip_open(zip_path.c_str(), ZIP_CREATE, NULL);
+        struct archive *zf = archive_write_new();
         if (zf == NULL)
         {
+            activity.fail("Failed to create zip");
+            return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
+        }
+
+        archive_write_set_format_zip(zf);
+        if (archive_write_open_filename(zf, zip_path.c_str()) < ARCHIVE_OK)
+        {
+            archive_write_free(zf);
             activity.fail("Failed to create zip");
             return Failed(connection, MHD_HTTP_OK, "Failed to create zip");
         }
@@ -1840,25 +1878,27 @@ namespace
 
             const std::string &src = collector.items[i];
             const size_t slash_pos = src.find_last_of('/');
-            const int ret = ZipUtil::ZipAddPath(zf, src, slash_pos != std::string::npos ? (int)(slash_pos + 1) : 1);
+            const int ret = ZipUtil::ZipAddPath(zf, src, slash_pos != std::string::npos ? (int)(slash_pos + 1) : 0);
             if (ret <= 0)
             {
-                zip_close(zf);
+                // Frees the archive and discards the partial file.
+                archive_write_free(zf);
                 FS::Rm(zip_path.c_str());
                 activity.fail("Failed to create zip file");
                 return Failed(connection, MHD_HTTP_OK, "Failed to create zip file");
             }
         }
 
-        // Cancelled: discard the partial archive (unlike compress, which keeps it).
+        // Cancelled: discard the partial archive.
         if (Activities::Stopped())
         {
-            zip_close(zf);
+            archive_write_free(zf);
             FS::Rm(zip_path.c_str());
             return Failed(connection, MHD_HTTP_OK, "Cancelled");
         }
 
-        zip_close(zf);
+        // Finalizes the zip (central directory included).
+        archive_write_free(zf);
 
         const int64_t size = FS::GetSize(zip_path);
         const int fd = FS::OpenRead(zip_path);
@@ -2077,8 +2117,8 @@ namespace
 
         const std::string zip_path = TrimSlash(folder) + "/" + compressed_filename;
 
-        // Start from a clean archive: zip_open with ZIP_CREATE keeps existing
-        // entries when the file is already there.
+        // Start from a clean archive: the writer truncates an existing file,
+        // but remove it anyway so a failed run never leaves a stale zip.
         if (FS::FileExists(zip_path.c_str()))
             FS::Rm(zip_path.c_str());
 

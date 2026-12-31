@@ -22,7 +22,6 @@
 
 extern "C"
 {
-#include <zip.h>
 #include <un7zip.h>
 #include <unrar.h>
 }
@@ -32,15 +31,6 @@ extern "C"
 namespace ZipUtil
 {
     static char filename_extracted[256];
-
-    void callback_zip(zip_t *zf, double progress, void *client_data)
-    {
-        (void)zf;
-        (void)client_data;
-        // The compress progress callback reports a 0..1 fraction scaled to the
-        // same 100000 unit the tracker progress bar uses.
-        Activities::ProgressCurrent((uint64_t)(progress * 100000), 100000);
-    }
 
     void callback_7zip(const char *fileName, unsigned long fileSize, unsigned fileNum, unsigned numFiles)
     {
@@ -59,53 +49,118 @@ namespace ZipUtil
         }
     }
 
-    int ZipAddFile(zip_t *zf, const std::string &path, int filename_start)
+    // Adds one file to the archive. Returns 1 on success (or a cancel between
+    // files, which leaves nothing half-written), a negative value on error, or
+    // 2 when cancelled inside the file: the entry is then truncated, so
+    // callers must drop the partial archive instead of finalizing it.
+    int ZipAddFile(struct archive *a, const std::string &path, int filename_start)
     {
-        // Cancelled between files: report success so callers take their cancel
-        // paths and keep the partial archive. libzip's progress callback is
-        // void, so a single file cannot be interrupted mid-read here.
         if (Activities::Stopped())
             return 1;
 
-        int res;
-        struct zip_source *source = zip_source_file(zf, path.c_str(), 0, 0);
-        if (!source)
-        {
-            return 0;
-        }
-
-        res = zip_add(zf, path.substr(filename_start).c_str(), source);
+        // Get file stat
+        struct stat file_stat;
+        memset(&file_stat, 0, sizeof(file_stat));
+        const int res = stat(path.c_str(), &file_stat);
         if (res < 0)
             return res;
+
+        // Open before writing the header: a failure here leaves no truncated
+        // entry behind.
+        int fd = FS::OpenRead(path);
+        if (fd < 0)
+            return 0;
+
+        struct archive_entry *entry = archive_entry_new();
+        archive_entry_set_pathname(entry, path.substr(filename_start).c_str());
+        archive_entry_set_filetype(entry, AE_IFREG);
+        archive_entry_set_size(entry, (la_int64_t)file_stat.st_size);
+        archive_entry_set_perm(entry, file_stat.st_mode & 0777);
+        archive_entry_set_mtime(entry, file_stat.st_mtime, 0);
+        archive_write_header(a, entry);
+
+        // Add file to zip. The cancel check runs per chunk, so a large file
+        // can be stopped mid-read.
+        void *buf = malloc(TRANSFER_SIZE);
+        uint64_t written_total = 0;
+
+        while (1)
+        {
+            if (Activities::Stopped())
+            {
+                free(buf);
+                FS::Close(fd);
+                archive_entry_free(entry);
+                return 2;
+            }
+
+            int read = FS::Read(fd, buf, TRANSFER_SIZE);
+            if (read < 0)
+            {
+                free(buf);
+                FS::Close(fd);
+                archive_entry_free(entry);
+                return read;
+            }
+
+            if (read == 0)
+                break;
+
+            int written = archive_write_data(a, buf, read);
+            if (written < 0)
+            {
+                free(buf);
+                FS::Close(fd);
+                archive_entry_free(entry);
+                return written;
+            }
+
+            written_total += (uint64_t)read;
+            Activities::ProgressCurrent(written_total, (uint64_t)file_stat.st_size);
+        }
+
+        free(buf);
+        FS::Close(fd);
+        archive_entry_free(entry);
 
         return 1;
     }
 
-    int ZipAddFolder(zip_t *zf, const std::string &path, int filename_start)
+    int ZipAddFolder(struct archive *a, const std::string &path, int filename_start)
     {
-        int res;
+        // >= also covers a trailing-slash item, whose substring would be empty.
+        if (filename_start >= (int)path.length())
+            return 1;
+
+        struct stat file_stat;
+        memset(&file_stat, 0, sizeof(file_stat));
+        const int res = stat(path.c_str(), &file_stat);
+        if (res < 0)
+            return res;
+
+        struct archive_entry *entry = archive_entry_new();
 
         // Open new file in zip
         std::string folder = path.substr(filename_start);
         if (folder[folder.length() - 1] != '/')
             folder = folder + "/";
 
-        res = zip_add_dir(zf, folder.c_str());
+        archive_entry_set_pathname(entry, folder.c_str());
+        archive_entry_set_filetype(entry, AE_IFDIR);
+        archive_entry_set_perm(entry, file_stat.st_mode & 0777);
+        archive_entry_set_mtime(entry, file_stat.st_mtime, 0);
+        archive_write_header(a, entry);
 
-        if (res < 0)
-            return res;
-
+        archive_entry_free(entry);
         return 1;
     }
 
-    int ZipAddPath(zip_t *zf, const std::string &path, int filename_start)
+    int ZipAddPath(struct archive *a, const std::string &path, int filename_start)
     {
-        zip_register_progress_callback_with_state(zf, 0.001f, callback_zip, nullptr, nullptr);
-
         DIR *dfd = opendir(path.c_str());
         if (dfd != NULL)
         {
-            int ret = ZipAddFolder(zf, path, filename_start);
+            int ret = ZipAddFolder(a, path, filename_start);
             if (ret <= 0)
                 return ret;
 
@@ -114,7 +169,10 @@ namespace ZipUtil
             {
                 dirent = readdir(dfd);
                 if (Activities::Stopped())
+                {
+                    closedir(dfd);
                     return 1;
+                }
                 if (dirent != NULL && strcmp(dirent->d_name, ".") != 0 && strcmp(dirent->d_name, "..") != 0)
                 {
                     int new_path_length = path.length() + strlen(dirent->d_name) + 2;
@@ -125,15 +183,23 @@ namespace ZipUtil
 
                     if (dirent->d_type & DT_DIR)
                     {
-                        ret = ZipAddPath(zf, new_path, filename_start);
+                        ret = ZipAddPath(a, new_path, filename_start);
                     }
                     else
                     {
                         Activities::ItemCurrent(new_path);
-                        ret = ZipAddFile(zf, new_path, filename_start);
+                        ret = ZipAddFile(a, new_path, filename_start);
                     }
 
                     free(new_path);
+
+                    // Cancelled inside a file: propagate the truncation signal
+                    // so the top caller drops the partial archive.
+                    if (ret == 2)
+                    {
+                        closedir(dfd);
+                        return 2;
+                    }
 
                     // Some folders are protected and return 0x80010001. Bypass them
                     if (ret <= 0)
@@ -149,7 +215,7 @@ namespace ZipUtil
         else
         {
             Activities::ItemCurrent(path);
-            return ZipAddFile(zf, path, filename_start);
+            return ZipAddFile(a, path, filename_start);
         }
 
         return 1;

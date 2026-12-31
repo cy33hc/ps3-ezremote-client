@@ -43,7 +43,8 @@ int BaseClient::DownloadProgressCallback(void* ptr, double dTotalToDownload, dou
     client->SetTransferredBytes((uint64_t)dNowDownloaded);
     client->SetTotalBytes((uint64_t)dTotalToDownload);
     Activities::ProgressCurrent(client->TransferredBytes(), client->TotalBytes());
-    return 0;
+    // Non-zero aborts the transfer on cancel/shutdown.
+    return Activities::Stopped() ? 1 : 0;
 }
 
 int BaseClient::UploadProgressCallback(void* ptr, double dTotalToDownload, double dNowDownloaded, double dTotalToUpload, double dNowUploaded)
@@ -56,7 +57,7 @@ int BaseClient::UploadProgressCallback(void* ptr, double dTotalToDownload, doubl
     client->SetTransferredBytes((uint64_t)dNowUploaded);
     client->SetTotalBytes((uint64_t)dTotalToUpload);
     Activities::ProgressCurrent(client->TransferredBytes(), client->TotalBytes());
-    return 0;
+    return Activities::Stopped() ? 1 : 0;
 }
 
 int BaseClient::Connect(const std::string &url, const std::string &username, const std::string &password)
@@ -85,6 +86,9 @@ int BaseClient::Connect(const std::string &url, const std::string &username, con
                            "TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256:"
                            "TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256:"
                            "TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256");
+
+    if (!this->referer.empty())
+        client->SetReferer(this->referer);
 
     if (Ping())
         this->connected = true;

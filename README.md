@@ -10,7 +10,7 @@ ezRemote Client is an application that allows you to connect the PS3 to remote F
   - Per-job state — Running / Done / Failed / Partial / Cancelled
   - Shows per job progress in activity dialog
   - Cancel any running activity from either Native/WebUI
-- Ported the webui from PS4 and PS5. (Screenshot from PS5, but UI is pretty similar)
+- Ported the webui from PS4 and PS5.
   Access the webui via `http://<PS3 IP>:9090/index.html`
 
 **Web UI**

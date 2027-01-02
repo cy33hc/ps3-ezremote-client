@@ -2,6 +2,21 @@
 
 ezRemote Client is an application that allows you to connect the PS3 to remote FTP, SMB(Windows Share), NFS, WebDAV, HTTP servers to transfer files. The interface is inspired by Filezilla client which provides a commander like GUI.
 
+**NEW: As of v1.18**
+- Ported the multi tasking functions from PS4 and PS5. 
+  - App how supports multi tasking on both Native UI and Web UI
+  - Introduced Activities Dialog to track the progress of the parallel activities
+  - Option to display activity dialog whenever new activity is started
+  - Per-job state — Running / Done / Failed / Partial / Cancelled
+  - Shows per job progress in activity dialog
+  - Cancel any running activity from either Native/WebUI
+- Ported the webui from PS4 and PS5. (Screenshot from PS5, but UI is pretty similar)
+  Access the webui via `http://<PS3 IP>:9090/index.html`
+
+**Web UI**
+![Preview](/screenshot_webui.jpg)
+
+**Console UI**
 ![Preview](/screenshot.jpg)
 
 ## Features
